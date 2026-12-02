@@ -448,6 +448,254 @@ function getSheetTime(date){
 }
 
 // ════════════════════════════════════════════════════════════
+// INTEGRAÇÃO ABSENTEISMO (Firebase do projeto ABSENTEISMO — somente leitura)
+// Base de colaboradores ativos mês a mês + faltas, atestados e
+// dias trabalhados em sábados, domingos e feriados.
+// ════════════════════════════════════════════════════════════
+const ABS_DB='https://absenteismo-fc544-default-rtdb.firebaseio.com/frequencia';
+const ABS_DEFAULT_CODES=[
+  {c:'P',cat:'trabalho'},{c:'H',cat:'trabalho'},{c:'AP',cat:'trabalho'},
+  {c:'FA',cat:'ausencia'},{c:'AT',cat:'ausencia'},{c:'LT',cat:'ausencia'},
+  {c:'FE',cat:'abonado'},{c:'FO',cat:'abonado'},{c:'AF',cat:'abonado'},
+  {c:'DV',cat:'desligamento'},{c:'D',cat:'desligamento'}
+];
+const ABS={colab:null,feriados:{},codes:ABS_DEFAULT_CODES,mes:{},baseLoading:false,monthLoading:{},err:null,at:null};
+const ABS_ARR=v=>Array.isArray(v)?v:v&&typeof v==='object'?Object.values(v):[];
+const ABS_NORM=s=>String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase()
+  .replace(/[^A-Z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+const ABS_ISO=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const ABS_PD=s=>{const[a,b,c]=s.split('-').map(Number);return new Date(a,b-1,c||1)};
+const ABS_ADD=(s,n)=>{const d=ABS_PD(s);d.setDate(d.getDate()+n);return ABS_ISO(d)};
+const ABS_TODAY=()=>ABS_ISO(new Date());
+const ABS_MLAST=ym=>`${ym}-${String(MDAYS(ym)).padStart(2,'0')}`;
+function ABS_DAYS(a,b){const r=[];for(let d=a;d<=b&&r.length<800;d=ABS_ADD(d,1))r.push(d);return r}
+function ABS_MONTHS(a,b){const r=[];let ym=a.slice(0,7);const end=b.slice(0,7);while(ym<=end&&r.length<36){r.push(ym);ym=addMonth(ym,1)}return r}
+
+const absCat=c=>{const x=ABS.codes.find(k=>k.c===c);return x?x.cat:''};
+const absInicio=c=>c.admissao||(ABS_ARR(c.funcoes).slice().sort((a,b)=>a.inicio<b.inicio?-1:1)[0]||{}).inicio||'0000-00-00';
+const absAtivo=(c,d)=>absInicio(c)<=d&&(!c.desligamento||d<c.desligamento);
+const absAtivoPeriodo=(c,a,b)=>absInicio(c)<=b&&(!c.desligamento||c.desligamento>a);
+function absFnEm(c,d){
+  const f=ABS_ARR(c.funcoes).slice().sort((a,b)=>a.inicio<b.inicio?-1:1);
+  let r=f[0]?f[0].funcao:'SEM FUNÇÃO';for(const x of f)if(x.inicio<=d)r=x.funcao;return r;
+}
+function absReg(id,d){const m=ABS.mes[d.slice(0,7)];const e=m&&m[id]&&m[id][d.slice(8,10)];return e&&e.c?e.c:''}
+const absPeople=()=>Object.entries(ABS.colab||{}).map(([id,c])=>({id,...c}));
+
+// Período usado pelo Dashboard de Concorrência (Lançamentos) ou mês atual
+function absPeriod(){
+  const cp=DB.get('concPeriod',{start:'',end:''});
+  if(cp.start&&cp.end)return{start:cp.start,end:cp.end};
+  const m=CRM();return{start:m+'-01',end:ABS_MLAST(m)};
+}
+
+async function absFetch(path){
+  const r=await fetch(`${ABS_DB}/${path}.json`,{cache:'no-store'});
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  return r.json();
+}
+function absRerender(){
+  if(!CU)return;
+  if(['conc-dash','dashboard','users','my-tracking'].includes(PAGE))renderPage();
+}
+async function absLoadBase(force){
+  if(ABS.baseLoading||(ABS.colab&&!force))return;
+  ABS.baseLoading=true;
+  try{
+    const[colab,fer,cod]=await Promise.all([absFetch('colab'),absFetch('feriados'),absFetch('config/codigos').catch(()=>null)]);
+    ABS.colab=colab||{};ABS.feriados=fer||{};
+    const cl=ABS_ARR(cod).filter(x=>x&&x.c);if(cl.length)ABS.codes=cl;
+    ABS.err=null;ABS.at=new Date();
+  }catch(e){ABS.err=e.message||'erro';if(!ABS.colab)ABS.colab=null}
+  ABS.baseLoading=false;absRerender();
+}
+async function absLoadMonths(months,force){
+  const need=months.filter(ym=>force||(!(ym in ABS.mes)&&!ABS.monthLoading[ym]));
+  if(!need.length)return;
+  need.forEach(ym=>ABS.monthLoading[ym]=true);
+  try{
+    const res=await Promise.all(need.map(ym=>absFetch('mes/'+ym).catch(()=>({}))));
+    need.forEach((ym,i)=>ABS.mes[ym]=res[i]||{});
+  }finally{need.forEach(ym=>delete ABS.monthLoading[ym])}
+  absRerender();
+}
+function absRefresh(){
+  ABS.mes={};ABS.colab=null;
+  const p=absPeriod();
+  absLoadBase(true);absLoadMonths(ABS_MONTHS(p.start,p.end),true);
+  renderPage();
+}
+
+// Vincula usuário do Incentivo ao colaborador do ABSENTEISMO (absId ou nome)
+function absMatch(u){
+  if(!ABS.colab||!u)return null;
+  if(u.absId&&ABS.colab[u.absId])return{id:u.absId,...ABS.colab[u.absId]};
+  const n=ABS_NORM(u.name);if(!n)return null;
+  const list=absPeople();
+  return list.find(p=>ABS_NORM(p.nome)===n)
+    ||list.find(p=>{const a=ABS_NORM(p.nome).split(' '),b=n.split(' ');
+      return a.length>1&&b.length>1&&a[0]===b[0]&&a[1]===b[1]&&a[a.length-1]===b[b.length-1]})
+    ||null;
+}
+
+// Elegibilidade mês a mês: ativo no ABSENTEISMO em algum dia do período.
+// Sem conexão com o ABSENTEISMO ou sem vínculo, vale o status do cadastro local.
+function absEligible(u,start,end){
+  const p=absMatch(u);
+  if(!p)return!!u.active;
+  return absAtivoPeriodo(p,start,end);
+}
+
+// Resumo por colaborador no período
+function absSummary(start,end){
+  const ds=ABS_DAYS(start,end);
+  const users=gU().filter(u=>u.role!=='admin');
+  return absPeople().filter(p=>absAtivoPeriodo(p,start,end)).map(p=>{
+    const s={p,fa:0,at:0,lt:0,prev:0,trab:0,sab:0,dom:0,fer:0,dSab:[],dDom:[],dFer:[],dFa:[],dAt:[]};
+    for(const d of ds){
+      if(!absAtivo(p,d))continue;
+      const c=absReg(p.id,d);if(!c)continue;
+      const cat=absCat(c);
+      if(cat==='trabalho'||cat==='ausencia')s.prev++;
+      if(c==='FA'){s.fa++;s.dFa.push(d)}
+      else if(c==='AT'){s.at++;s.dAt.push(d)}
+      else if(cat==='ausencia')s.lt++;
+      if(cat==='trabalho'){
+        s.trab++;
+        const w=ABS_PD(d).getDay();
+        if(ABS.feriados[d]){s.fer++;s.dFer.push(d)}
+        else if(w===6){s.sab++;s.dSab.push(d)}
+        else if(w===0){s.dom++;s.dDom.push(d)}
+      }
+    }
+    const den=s.prev||1;
+    s.scoreFa=1-s.fa/den;s.scoreAt=1-s.at/den;s.score=1-(s.fa+s.at)/den;
+    s.extra=s.sab+s.dom+s.fer;
+    let ref=end<ABS_TODAY()?end:ABS_TODAY();if(p.desligamento&&p.desligamento<=ref)ref=ABS_ADD(p.desligamento,-1);
+    s.func=absFnEm(p,ref);
+    s.user=users.find(u=>{const m=absMatch(u);return m&&m.id===p.id})||null;
+    s.saiu=p.desligamento&&p.desligamento<=end?p.desligamento:'';
+    s.entrou=p.admissao&&p.admissao>=start&&p.admissao<=end?p.admissao:'';
+    return s;
+  }).sort((a,b)=>b.score-a.score||a.fa+a.at-(b.fa+b.at)||b.extra-a.extra||a.p.nome.localeCompare(b.p.nome,'pt'));
+}
+
+function absScoreBadge(v,prev){
+  if(!prev)return'<span class="badge b-gray">—</span>';
+  const cls=v>=.98?'b-green':v>=.93?'b-orange':'b-red';
+  return`<span class="badge ${cls}">${(v*100).toFixed(1)}%</span>`;
+}
+const absDList=l=>l.map(d=>FD(d).slice(0,5)).join(', ');
+
+function absSection(){
+  const{start,end}=absPeriod();
+  const months=ABS_MONTHS(start,end);
+  const head=`<div class="ch"><h3>🩺 Assiduidade & Fim de Semana — base ABSENTEISMO</h3>
+      <div class="flex gap8" style="align-items:center">
+        ${ABS.at?`<span style="font-size:10px;color:var(--muted)">Atualizado ${ABS.at.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})}</span>`:''}
+        <button class="btn btn-ghost btn-sm" onclick="absRefresh()">🔄 Atualizar</button>
+      </div></div>`;
+  if(!ABS.colab&&!ABS.err)absLoadBase();
+  absLoadMonths(months);
+  if(ABS.err&&!ABS.colab)return`<div class="card mb">${head}<div class="cb">
+      <div class="alert a-warn">⚠️ Não foi possível ler o ABSENTEISMO (${ABS.err}). Verifique a internet e as regras de leitura do Firebase <span class="mono">absenteismo-fc544</span> e clique em Atualizar.</div></div></div>`;
+  const loading=!ABS.colab||months.some(ym=>!(ym in ABS.mes));
+  if(loading)return`<div class="card mb">${head}<div class="cb" style="color:var(--muted);font-size:12px"><span class="spin">⏳</span> Carregando colaboradores, faltas e atestados do ABSENTEISMO…</div></div>`;
+
+  const rows=absSummary(start,end);
+  const tot=rows.reduce((t,r)=>({fa:t.fa+r.fa,at:t.at+r.at,prev:t.prev+r.prev,sab:t.sab+r.sab,dom:t.dom+r.dom,fer:t.fer+r.fer}),{fa:0,at:0,prev:0,sab:0,dom:0,fer:0});
+  const scoreEq=tot.prev?1-(tot.fa+tot.at)/tot.prev:1;
+  const ferPer=Object.keys(ABS.feriados).filter(d=>d>=start&&d<=end).sort();
+  const porMes=months.map(ym=>{
+    const a=ym+'-01'>start?ym+'-01':start,b=ABS_MLAST(ym)<end?ABS_MLAST(ym):end;
+    return{ym,n:absPeople().filter(p=>absAtivoPeriodo(p,a,b)).length};
+  });
+
+  return`<div class="card mb">${head}
+  <div class="cb">
+    <div class="g4 mb">
+      <div class="sc blue"><div class="sc-label">Ativos no período</div>
+        <div class="sc-val">${rows.length}</div>
+        <div class="sc-sub">${porMes.map(m=>`${FMTH(m.ym)}: <b>${m.n}</b>`).join(' · ')}</div></div>
+      <div class="sc ${scoreEq>=.98?'green':scoreEq>=.93?'orange':'red'}"><div class="sc-label">Score assiduidade equipe</div>
+        <div class="sc-val">${(scoreEq*100).toFixed(1)}%</div>
+        <div class="sc-sub">${tot.prev} dias previstos de trabalho</div></div>
+      <div class="sc red"><div class="sc-label">Faltas · Atestados</div>
+        <div class="sc-val">${tot.fa} <span style="font-size:16px;color:var(--muted)">·</span> ${tot.at}</div>
+        <div class="sc-sub">dias de falta · dias de atestado</div></div>
+      <div class="sc orange"><div class="sc-label">Trabalhados em Sáb/Dom/Feriado</div>
+        <div class="sc-val">${tot.sab+tot.dom+tot.fer}</div>
+        <div class="sc-sub">Sáb ${tot.sab} · Dom ${tot.dom} · Feriado ${tot.fer}</div></div>
+    </div>
+    ${ferPer.length?`<div class="alert a-info mb">🎌 Feriados no período: ${ferPer.map(d=>`<b>${FD(d).slice(0,5)}</b>${ABS.feriados[d]&&ABS.feriados[d].nome?' '+ABS.feriados[d].nome:''}`).join(' · ')}</div>`:''}
+    <div class="tw"><table><thead><tr>
+      <th>Colaborador</th><th>Função</th>
+      <th title="Dias com código FA">Faltas</th><th title="Dias com código AT">Atestados</th>
+      <th title="1 − faltas ÷ dias previstos">Score Faltas</th><th title="1 − atestados ÷ dias previstos">Score Atestados</th>
+      <th title="1 − (faltas + atestados) ÷ dias previstos (P, H, AP, FA, AT, LT)">Score Assiduidade</th>
+      <th>Sáb</th><th>Dom</th><th>Feriado</th><th>Total FS/Fer.</th>
+    </tr></thead><tbody>
+    ${rows.length?rows.map(r=>`<tr>
+      <td style="font-weight:700">${SHORT(r.p.nome)}
+        ${r.saiu?`<span class="badge b-red" style="margin-left:4px">saiu ${FD(r.saiu).slice(0,5)}</span>`:''}
+        ${r.entrou?`<span class="badge b-blue" style="margin-left:4px">entrou ${FD(r.entrou).slice(0,5)}</span>`:''}
+        ${!r.user?`<span class="badge b-gray" style="margin-left:4px" title="Sem usuário no Incentivo — use Usuários › Sincronizar ABSENTEISMO">sem usuário</span>`:''}</td>
+      <td><span class="badge ${r.func==='LÍDER'?'b-purple':r.func==='CONFERENTE'?'b-blue':r.func==='ANALISTA'?'b-green':'b-orange'}">${r.func}</span></td>
+      <td title="${absDList(r.dFa)}" style="font-weight:700;color:${r.fa?'var(--danger)':'var(--muted)'}">${r.fa}</td>
+      <td title="${absDList(r.dAt)}" style="font-weight:700;color:${r.at?'var(--warning)':'var(--muted)'}">${r.at}</td>
+      <td>${absScoreBadge(r.scoreFa,r.prev)}</td>
+      <td>${absScoreBadge(r.scoreAt,r.prev)}</td>
+      <td>${absScoreBadge(r.score,r.prev)}</td>
+      <td title="${absDList(r.dSab)}">${r.sab||'<span style="color:var(--muted)">0</span>'}</td>
+      <td title="${absDList(r.dDom)}">${r.dom||'<span style="color:var(--muted)">0</span>'}</td>
+      <td title="${absDList(r.dFer)}">${r.fer||'<span style="color:var(--muted)">0</span>'}</td>
+      <td><strong>${r.extra}</strong></td>
+    </tr>`).join(''):`<tr><td colspan="11" style="text-align:center;color:var(--muted);padding:18px">Nenhum colaborador ativo no ABSENTEISMO neste período.</td></tr>`}
+    </tbody></table></div>
+    <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5">
+      Dados lidos do projeto ABSENTEISMO no período ${FD(start)} a ${FD(end)}. Score = 1 − dias de ausência ÷ dias previstos de trabalho (P, H, AP, FA, AT, LT; férias, folgas e afastamentos não contam).
+      Sáb/Dom/Feriado = dias com presença lançada (P, H, AP); feriado em fim de semana conta só como feriado. Passe o mouse sobre os números para ver as datas.
+    </div>
+  </div></div>`;
+}
+
+// Usuários: traz para o Incentivo quem está ativo no ABSENTEISMO no mês atual
+function absUserLogin(nome,users){
+  const t=ABS_NORM(nome).toLowerCase().split(' ').filter(x=>x.length>1);
+  let base=(t[0]||'colab')+(t[1]?'.'+t[1]:'');let l=base,i=2;
+  while(users.some(u=>u.username===l))l=base+(i++);
+  return l;
+}
+function absSyncUsers(){
+  if(!ABS.colab){absLoadBase();alert('Carregando o ABSENTEISMO… tente novamente em alguns segundos.');return}
+  const m=CRM(),a=m+'-01',b=ABS_MLAST(m),hoje=ABS_TODAY();
+  const users=gU();const novos=[],ativ=[],inat=[],func=[];
+  for(const p of absPeople()){
+    const noMes=absAtivoPeriodo(p,a,b),hojeAtivo=absAtivo(p,hoje);
+    const fn=absFnEm(p,hojeAtivo?hoje:(p.desligamento?ABS_ADD(p.desligamento,-1):hoje));
+    const u=users.find(x=>x.role!=='admin'&&(x.absId===p.id||(!x.absId&&absMatch(x)&&absMatch(x).id===p.id)));
+    if(u){
+      u.absId=p.id;
+      if(u.func!==fn){func.push(`${SHORT(u.name)}: ${u.func} → ${fn}`);u.func=fn}
+      if(noMes&&!u.active){u.active=true;ativ.push(SHORT(u.name))}
+      if(!noMes&&u.active){u.active=false;inat.push(SHORT(u.name))}
+    }else if(noMes&&hojeAtivo){
+      const nu={id:Math.max(0,...users.map(x=>x.id))+1,name:p.nome.toUpperCase(),
+        username:absUserLogin(p.nome,users),role:fn==='LÍDER'?'lider':'equipe',func:fn,password:r4(),active:true,absId:p.id};
+      users.push(nu);novos.push(`${SHORT(nu.name)} (${fn}) — login ${nu.username} / senha ${nu.password}`);
+    }
+  }
+  if(!novos.length&&!ativ.length&&!inat.length&&!func.length){alert(`Tudo certo: os usuários já estão alinhados com os ativos do ABSENTEISMO em ${FMTH(m)}.`);return}
+  const msg=[`Sincronizar com os ativos do ABSENTEISMO em ${FMTH(m)}?`,
+    novos.length?`\nNOVOS (${novos.length}):\n• `+novos.join('\n• '):'',
+    ativ.length?`\nREATIVAR (${ativ.length}): `+ativ.join(', '):'',
+    inat.length?`\nDESATIVAR — inativos no mês (${inat.length}): `+inat.join(', '):'',
+    func.length?`\nFUNÇÃO ATUALIZADA (${func.length}):\n• `+func.join('\n• '):''].join('');
+  if(!confirm(msg))return;
+  sU(users);nav('users');
+}
+
+// ════════════════════════════════════════════════════════════
 // PAYMENT CALCULATIONS
 // ════════════════════════════════════════════════════════════
 function calcTeam(userId,month){
@@ -488,7 +736,7 @@ function calcTeam(userId,month){
 
 function getTeamRankings(month){
   const cfg=gC();
-  const equipe=gU().filter(u=>u.role==='equipe'&&u.active);
+  const equipe=gU().filter(u=>u.role==='equipe'&&absEligible(u,month+'-01',ABS_MLAST(month)));
   const calcs=equipe.map(u=>({user:u,...calcTeam(u.id,month)}));
   calcs.sort((a,b)=>b.compositeScore-a.compositeScore);
   const slice=cfg.teamTotal/3;
@@ -561,7 +809,7 @@ function calcTeamPeriod(userId,start,end){
 
 function getTeamRankingsPeriod(start,end){
   const cfg=gC();
-  const equipe=gU().filter(u=>u.role==='equipe'&&u.active);
+  const equipe=gU().filter(u=>u.role==='equipe'&&(start&&end?absEligible(u,start,end):absEligible(u,CRM()+'-01',ABS_MLAST(CRM()))));
   const calcs=equipe.map(u=>({user:u,...calcTeamPeriod(u.id,start,end)}));
   calcs.sort((a,b)=>b.compositeScore-a.compositeScore);
   const slice=cfg.teamTotal/3;
@@ -887,7 +1135,9 @@ function pgUsers(){
   const users=gU();
   return`<div class="card">
   <div class="ch"><h3>👥 Usuários Cadastrados (${users.length})</h3>
-    <button class="btn btn-primary btn-sm" onclick="openUserModal()">+ Novo</button></div>
+    <div class="flex gap8">
+      ${CU.role==='admin'?`<button class="btn btn-ghost btn-sm" onclick="absSyncUsers()" title="Cria/ativa/desativa usuários conforme os ativos do mês no ABSENTEISMO">🔄 Sincronizar ABSENTEISMO</button>`:''}
+      <button class="btn btn-primary btn-sm" onclick="openUserModal()">+ Novo</button></div></div>
   <div class="tw"><table><thead><tr>
     <th>#</th><th>Nome</th><th>Login</th><th>Função</th><th>Perfil</th>
     <th>Senha</th><th>Status</th><th>Ações</th>
@@ -929,7 +1179,7 @@ function openUserModal(id){
         <input id="u-l" value="${u?.username||''}" placeholder="ex: joao.silva"/></div>
       <div class="fg"><label>Função</label>
         <select id="u-f">
-          ${['ADMIN','LÍDER','CONFERENTE','AJUDANTE'].map(f=>`<option ${u?.func===f?'selected':''}>${f}</option>`).join('')}
+          ${['ADMIN','LÍDER','ANALISTA','CONFERENTE','AJUDANTE'].map(f=>`<option ${u?.func===f?'selected':''}>${f}</option>`).join('')}
         </select></div>
       <div class="fg"><label>Perfil de Acesso</label>
         <select id="u-r">
@@ -2017,6 +2267,8 @@ function pgConcDash(){
     </tbody></table></div>
   </div>
 
+  ${absSection()}
+
   <div class="card">
     <div class="ch"><h3>💰 Programação de Pagamento</h3>
       <span class="badge b-purple">Total: ${FM(totalPaid+lPay.total)}</span>
@@ -2137,6 +2389,7 @@ function startAutoSync(){
 (async function(){
   await cloudPull();
   initDB();
+  absLoadBase();
   render();
   injectSyncWidget();
   startAutoSync();
