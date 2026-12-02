@@ -496,7 +496,9 @@ async function absFetch(path){
 }
 function absRerender(){
   if(!CU)return;
-  if(['conc-dash','dashboard','users','my-tracking'].includes(PAGE))renderPage();
+  const a=document.activeElement;
+  if(a&&['INPUT','TEXTAREA','SELECT'].includes(a.tagName))return;
+  if(['conc-dash','dashboard','users','my-tracking','daily-entry','weekend-leader','weekend-admin'].includes(PAGE))renderPage();
 }
 async function absLoadBase(force){
   if(ABS.baseLoading||(ABS.colab&&!force))return;
@@ -545,6 +547,9 @@ function absEligible(u,start,end){
   if(!p)return!!u.active;
   return absAtivoPeriodo(p,start,end);
 }
+
+// Ativo no ABSENTEISMO na data (sem vínculo/sem conexão: status do cadastro)
+function absAtivoEm(u,d){const p=absMatch(u);return p?absAtivo(p,d||ABS_TODAY()):!!u.active}
 
 // Resumo por colaborador no período
 function absSummary(start,end){
@@ -1328,7 +1333,7 @@ function pgWeekendAdmin(){
   const month=CRM();
   const avail=gWA().filter(a=>a.date.startsWith(month));
   const conf=gWC();
-  const users=gU().filter(u=>u.role==='equipe'&&u.active);
+  const users=gU().filter(u=>u.role==='equipe'&&absAtivoEm(u));
   const byDate={};
   avail.forEach(a=>{if(!byDate[a.date])byDate[a.date]=[];byDate[a.date].push(a)});
   const dates=Object.keys(byDate).sort();
@@ -1590,7 +1595,7 @@ const DS={team:{},leader:{doc:true,time:'',charge:true,idx4:true,timeDesc:'',cha
 
 function pgDailyEntry(){
   const dt=_entryDate;
-  const equipe=gU().filter(u=>u.role==='equipe'&&u.active);
+  const equipe=gU().filter(u=>u.role==='equipe'&&absAtivoEm(u,dt));
   const existRecs=gR().filter(r=>r.date===dt);
   const existLR=gLR().find(r=>r.date===dt);
 
@@ -1803,7 +1808,7 @@ function updateTimeStatus(){
 }
 
 function saveTeamRecs(date){
-  const equipe=gU().filter(u=>u.role==='equipe'&&u.active);
+  const equipe=gU().filter(u=>u.role==='equipe'&&absAtivoEm(u,date));
   let recs=gR().filter(r=>r.date!==date);
   equipe.forEach(u=>{
     const s=DS.team[u.id]||{};
@@ -1848,7 +1853,7 @@ function pgWeekendLeader(){
   const month=CRM();
   const avail=gWA().filter(a=>a.date.startsWith(month)&&a.available===true);
   const conf=gWC().filter(c=>c.date.startsWith(month));
-  const users=gU().filter(u=>u.role==='equipe'&&u.active);
+  const users=gU().filter(u=>u.role==='equipe'&&absAtivoEm(u));
   const byDate={};
   avail.forEach(a=>{if(!byDate[a.date])byDate[a.date]=[];byDate[a.date].push(a)});
   // Only Saturdays (6) and Sundays (0)
@@ -1952,7 +1957,7 @@ function pgMyTracking(){
   }
   allDates=[...new Set([...allRecs.map(r=>r.date),...lrecDates])].sort().reverse().slice(0,30);
   dates=allDates;
-  const otherUsers=gU().filter(u=>u.role==='equipe'&&u.active&&u.id!==uid);
+  const otherUsers=gU().filter(u=>u.role==='equipe'&&absAtivoEm(u)&&u.id!==uid);
   const ti=cfg.ti;
 
   const rankColor=myRank?.rank<=3?'green':'orange';
