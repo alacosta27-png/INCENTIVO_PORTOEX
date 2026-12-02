@@ -509,7 +509,7 @@ async function absLoadBase(force){
     const cl=ABS_ARR(cod).filter(x=>x&&x.c);if(cl.length)ABS.codes=cl;
     ABS.err=null;ABS.at=new Date();
   }catch(e){ABS.err=e.message||'erro';if(!ABS.colab)ABS.colab=null}
-  ABS.baseLoading=false;absRerender();
+  ABS.baseLoading=false;absAutoSync();absRerender();
 }
 async function absLoadMonths(months,force){
   const need=months.filter(ym=>force||(!(ym in ABS.mes)&&!ABS.monthLoading[ym]));
@@ -671,31 +671,54 @@ function absUserLogin(nome,users){
   while(users.some(u=>u.username===l))l=base+(i++);
   return l;
 }
-function absSyncUsers(){
-  if(!ABS.colab){absLoadBase();alert('Carregando o ABSENTEISMO… tente novamente em alguns segundos.');return}
+function absSyncPlan(){
   const m=CRM(),a=m+'-01',b=ABS_MLAST(m),hoje=ABS_TODAY();
-  const users=gU();const novos=[],ativ=[],inat=[],func=[];
+  const users=JSON.parse(JSON.stringify(gU()));const ch={novos:[],ativ:[],inat:[],func:[],nome:[],m};
   for(const p of absPeople()){
     const noMes=absAtivoPeriodo(p,a,b),hojeAtivo=absAtivo(p,hoje);
     const fn=absFnEm(p,hojeAtivo?hoje:(p.desligamento?ABS_ADD(p.desligamento,-1):hoje));
+    const nome=String(p.nome||'').toUpperCase().trim();
     const u=users.find(x=>x.role!=='admin'&&(x.absId===p.id||(!x.absId&&absMatch(x)&&absMatch(x).id===p.id)));
     if(u){
       u.absId=p.id;
-      if(u.func!==fn){func.push(`${SHORT(u.name)}: ${u.func} → ${fn}`);u.func=fn}
-      if(noMes&&!u.active){u.active=true;ativ.push(SHORT(u.name))}
-      if(!noMes&&u.active){u.active=false;inat.push(SHORT(u.name))}
-    }else if(noMes&&hojeAtivo){
-      const nu={id:Math.max(0,...users.map(x=>x.id))+1,name:p.nome.toUpperCase(),
-        username:absUserLogin(p.nome,users),role:fn==='LÍDER'?'lider':'equipe',func:fn,password:r4(),active:true,absId:p.id};
-      users.push(nu);novos.push(`${SHORT(nu.name)} (${fn}) — login ${nu.username} / senha ${nu.password}`);
+      if(nome&&u.name!==nome){ch.nome.push(`${u.name} → ${nome}`);u.name=nome}
+      if(u.func!==fn){ch.func.push(`${SHORT(u.name)}: ${u.func} → ${fn}`);u.func=fn}
+      if(u.role!=='lider'&&fn==='LÍDER'&&hojeAtivo){u.role='lider'}
+      if(hojeAtivo&&!u.active){u.active=true;ch.ativ.push(SHORT(u.name))}
+      if(!hojeAtivo&&u.active){u.active=false;ch.inat.push(SHORT(u.name))}
+    }else if(hojeAtivo){
+      const nu={id:Math.max(0,...users.map(x=>x.id))+1,name:nome,username:absUserLogin(p.nome,users),
+        role:fn==='LÍDER'?'lider':'equipe',func:fn,password:r4(),active:true,absId:p.id};
+      users.push(nu);ch.novos.push(`${SHORT(nu.name)} (${fn}) — login ${nu.username} / senha ${nu.password}`);
     }
   }
-  if(!novos.length&&!ativ.length&&!inat.length&&!func.length){alert(`Tudo certo: os usuários já estão alinhados com os ativos do ABSENTEISMO em ${FMTH(m)}.`);return}
-  const msg=[`Sincronizar com os ativos do ABSENTEISMO em ${FMTH(m)}?`,
-    novos.length?`\nNOVOS (${novos.length}):\n• `+novos.join('\n• '):'',
-    ativ.length?`\nREATIVAR (${ativ.length}): `+ativ.join(', '):'',
-    inat.length?`\nDESATIVAR — inativos no mês (${inat.length}): `+inat.join(', '):'',
-    func.length?`\nFUNÇÃO ATUALIZADA (${func.length}):\n• `+func.join('\n• '):''].join('');
+  ch.total=ch.novos.length+ch.ativ.length+ch.inat.length+ch.func.length+ch.nome.length;
+  return{users,ch};
+}
+// Alinha automaticamente quando o admin ou o líder estão logados (1x por carregamento do ABSENTEISMO)
+let _absAutoDone=false;
+function absAutoSync(){
+  if(_absAutoDone||!ABS.colab||ABS.err||!CU||!['admin','lider'].includes(CU.role))return;
+  _absAutoDone=true;
+  const{users,ch}=absSyncPlan();
+  if(!ch.total)return;
+  sU(users);
+  const me=users.find(x=>x.id===CU.id);if(me)CU=me;
+  const t=document.createElement('div');
+  t.style.cssText='position:fixed;right:16px;bottom:16px;z-index:99999;background:#1A3A6E;color:#fff;padding:12px 16px;border-radius:10px;font:600 12px system-ui;max-width:360px;box-shadow:0 8px 24px rgba(0,0,0,.25);line-height:1.5;cursor:pointer';
+  t.innerHTML=`🔄 Equipe alinhada com o ABSENTEISMO${ch.novos.length?`<br>Novos: ${ch.novos.length} (senhas em Usuários)`:''}${ch.inat.length?`<br>Desativados: ${ch.inat.join(', ')}`:''}${ch.ativ.length?`<br>Reativados: ${ch.ativ.join(', ')}`:''}`;
+  t.onclick=()=>t.remove();document.body.appendChild(t);setTimeout(()=>t.remove(),12000);
+}
+function absSyncUsers(){
+  if(!ABS.colab){absLoadBase();alert('Carregando o ABSENTEISMO… tente novamente em alguns segundos.');return}
+  const{users,ch}=absSyncPlan();
+  if(!ch.total){alert(`Tudo certo: os usuários já estão alinhados com os ativos do ABSENTEISMO.`);return}
+  const msg=[`Sincronizar com os ativos do ABSENTEISMO?`,
+    ch.novos.length?`\nNOVOS (${ch.novos.length}):\n• `+ch.novos.join('\n• '):'',
+    ch.ativ.length?`\nREATIVAR (${ch.ativ.length}): `+ch.ativ.join(', '):'',
+    ch.inat.length?`\nDESATIVAR — desligados (${ch.inat.length}): `+ch.inat.join(', '):'',
+    ch.func.length?`\nFUNÇÃO (${ch.func.length}):\n• `+ch.func.join('\n• '):'',
+    ch.nome.length?`\nNOME COMPLETO (${ch.nome.length}):\n• `+ch.nome.join('\n• '):''].join('');
   if(!confirm(msg))return;
   sU(users);nav('users');
 }
@@ -998,6 +1021,7 @@ const TITLES={
 };
 
 function renderPage(){
+  absAutoSync();
   const t=document.getElementById('ptitle');
   const c=document.getElementById('pcontent');
   if(!t||!c)return;
