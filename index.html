@@ -289,9 +289,9 @@ const gC=()=>{
   return{...CFG0,...s,ti:{...CFG0.ti,...s.ti},li:{...CFG0.li,...s.li}};
 };
 const sC=c=>DB.set('cfg',c);
-const gR=()=>DB.get('records',[]);
+const gR=()=>_ovR||DB.get('records',[]);
 const sR=r=>DB.set('records',r);
-const gLR=()=>DB.get('lrecords',[]);
+const gLR=()=>_ovL||DB.get('lrecords',[]);
 const sLR=r=>DB.set('lrecords',r);
 const gWA=()=>DB.get('wavail',[]);
 const sWA=a=>DB.set('wavail',a);
@@ -313,7 +313,10 @@ function login(usr,pwd){
   );
   if(u){CU=u;return true}return false;
 }
-function logout(){CU=null;render()}
+function logout(){
+  if(peN()&&!confirm('Há alterações do período ainda não salvas. Sair e descartar?'))return;
+  PE.ch={};PE.desc={};PE.days=[];PE.off=0;PE.msg='';CU=null;render();
+}
 
 // ════════════════════════════════════════════════════════════
 // UTILS
@@ -499,6 +502,7 @@ function absRerender(){
   if(!CU)return;
   const a=document.activeElement;
   if(a&&['INPUT','TEXTAREA','SELECT'].includes(a.tagName))return;
+  if(PAGE==='period-grid'){peRefresh();return}
   if(['conc-dash','dashboard','users','my-tracking','daily-entry','weekend-leader','weekend-admin'].includes(PAGE))renderPage();
 }
 async function absLoadBase(force){
@@ -887,6 +891,7 @@ function navItems(){
       {id:'weekend-admin',ico:'📅',lbl:'Escala Fim de Semana'},
       {id:'records-admin',ico:'📋',lbl:'Lançamentos'},
       {id:'leader-calendar',ico:'🗓️',lbl:'Calendário Líder'},
+      {id:'period-grid',ico:'🗂️',lbl:'Período Completo'},
       {id:'conc-dash',ico:'🏆',lbl:'Dashboard Concorrência'},
     ]},
     {role:['lider'],sec:'Usuários',items:[
@@ -894,6 +899,7 @@ function navItems(){
     ]},
     {role:['lider'],sec:'Operações',items:[
       {id:'daily-entry',ico:'✏️',lbl:'Lançamento Diário'},
+      {id:'period-grid',ico:'🗂️',lbl:'Período Completo'},
       {id:'weekend-leader',ico:'📅',lbl:'Escala FS — Equipe'},
     ]},
     {role:['lider'],sec:'Meu Incentivo',items:[
@@ -948,7 +954,7 @@ const TITLES={
   'daily-entry':'Lançamento Diário','weekend-leader':'Escala FS — Equipe',
   'my-tracking':'Meu Acompanhamento','weekend-avail':'Disponibilidade Fim de Semana',
   'leader-calendar':'Calendário de Finalizações — Líder',
-  'conc-dash':'Dashboard de Concorrência'
+  'conc-dash':'Dashboard de Concorrência','period-grid':'Período Completo da Concorrência'
 };
 
 function renderPage(){
@@ -976,7 +982,7 @@ function renderPage(){
     'daily-entry':pgDailyEntry,'weekend-leader':pgWeekendLeader,
     'my-tracking':pgMyTracking,'weekend-avail':pgWeekendAvail,
     'leader-calendar':pgLeaderCalendar,
-    'conc-dash':pgConcDash
+    'conc-dash':pgConcDash,'period-grid':pgPeriodGrid
   };
   const fn=pages[PAGE];
   c.innerHTML=fn?fn():'<p>Página não encontrada</p>';
@@ -1764,19 +1770,20 @@ function updateTimeStatus(){
 
 function saveTeamRecs(date){
   const equipe=gU().filter(u=>u.role==='equipe'&&absAtivoEm(u,date));
+  const ant=gR().filter(r=>r.date===date);
   let recs=gR().filter(r=>r.date!==date);
   equipe.forEach(u=>{
     const s=DS.team[u.id]||{};
     const errDesc=document.getElementById('err-d-'+u.id)?.value||s.opErrDesc||'';
     const sysDesc=document.getElementById('sys-d-'+u.id)?.value||s.sysDesc||'';
     const idx4Desc=document.getElementById('idx4-d-'+u.id)?.value||s.idx4Desc||'';
-    recs.push({
+    recs.push(peKeepLog(true,ant.find(r=>r.userId===u.id),{
       id:Date.now()+u.id,date,userId:u.id,
       wsAvail:s.wsAvail!==false,
       opErr:{hasErr:!!s.opErr,desc:errDesc},
       sysUse:{used:s.sysUsed!==false,desc:sysDesc},
       idx4:{ok:s.idx4Ok!==false,desc:idx4Desc}
-    });
+    }));
   });
   sR(recs);
   const el=document.getElementById('team-msg');
@@ -1788,17 +1795,258 @@ function saveLeaderRec(date){
   const docDesc=document.getElementById('doc-d')?.value||DS.leader.docDesc||'';
   const chargeDesc=document.getElementById('charge-d')?.value||DS.leader.chargeDesc||'';
   const idx4Desc=document.getElementById('idx4-d-l')?.value||DS.leader.idx4Desc||'';
+  const ant=gLR().find(r=>r.date===date);
   let recs=gLR().filter(r=>r.date!==date);
-  recs.push({
+  recs.push(peKeepLog(false,ant,{
     id:Date.now(),date,
     doc:{ok:DS.leader.doc,desc:docDesc},
     time:{val:timeVal},
     charge:{ok:DS.leader.charge,desc:chargeDesc},
     idx4:{ok:DS.leader.idx4!==false,desc:idx4Desc}
-  });
+  }));
   sLR(recs);
   const el=document.getElementById('leader-msg');
   if(el){el.textContent='✅ Salvo!';setTimeout(()=>{if(el)el.textContent=''},3000)}
+}
+
+// ════════════════════════════════════════════════════════════
+// PAGE: PERÍODO COMPLETO (líder edita · admin consulta)
+// Todo o período da concorrência em uma tela. As alterações ficam em
+// rascunho (PE.ch) e só vão para os lançamentos ao clicar em Salvar.
+// ════════════════════════════════════════════════════════════
+const PE={ch:{},desc:{},off:0,days:[],msg:'',saving:false};
+let _ovR=null,_ovL=null; // lançamentos com o rascunho aplicado, só durante a prévia
+const peN=()=>Object.keys(PE.ch).length;
+const peEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const PE_T={
+  ws:{k:'E',get:r=>r.wsAvail!==false,set:(r,v)=>{r.wsAvail=v}},
+  err:{k:'O',get:r=>!r.opErr?.hasErr,set:(r,v)=>{r.opErr={...r.opErr,hasErr:!v}},d:'opErr'},
+  sys:{k:'S',get:r=>r.sysUse?.used!==false,set:(r,v)=>{r.sysUse={...r.sysUse,used:v}},d:'sysUse'},
+  i4:{k:'X',get:r=>r.idx4?.ok!==false,set:(r,v)=>{r.idx4={...r.idx4,ok:v}},d:'idx4'}
+};
+const PE_L={
+  doc:{get:r=>r.doc?.ok!==false,set:(r,v)=>{r.doc={...r.doc,ok:v}},d:'doc'},
+  time:{get:r=>r.time?.val||'',set:(r,v)=>{r.time={...r.time,val:v}}},
+  charge:{get:r=>r.charge?.ok!==false,set:(r,v)=>{r.charge={...r.charge,ok:v}},d:'charge'},
+  i4:{get:r=>r.idx4?.ok!==false,set:(r,v)=>{r.idx4={...r.idx4,ok:v}},d:'idx4'}
+};
+const peLbl=(t,f)=>{const c=gC();return t==='T'
+  ?{ws:c.ti.weekendScaleLabel,err:c.ti.operationalErrorsLabel,sys:c.ti.systemUseLabel,i4:c.ti.extraLabel,novo:'Lançamento do dia'}[f]
+  :{doc:c.li.vehicleDocLabel,time:c.li.departureTimeLabel,charge:c.li.systemChargeLabel,i4:c.li.extraLabel,novo:'Índices do dia'}[f]};
+const peTF=()=>gC().ti.extra>0?['ws','err','sys','i4']:['ws','err','sys'];
+const peLF=()=>gC().li.extra>0?['doc','time','charge','i4']:['doc','time','charge'];
+const peVal=v=>typeof v==='boolean'?(v?'OK':'Não OK'):(v||'sem horário');
+
+// Período oficial (definido pelo admin) deslocado em ciclos inteiros
+function pePeriod(){
+  const base=_adminStart&&_adminEnd?[_adminStart,_adminEnd]:[CRM()+'-01',ABS_MLAST(CRM())];
+  if(!PE.off)return base;
+  const mv=d=>{const ym=addMonth(d.slice(0,7),PE.off);
+    const fim=d===ABS_MLAST(d.slice(0,7));
+    return`${ym}-${String(fim?MDAYS(ym):Math.min(+d.slice(8),MDAYS(ym))).padStart(2,'0')}`};
+  return base.map(mv);
+}
+// Aplica o rascunho, item a item, sobre os lançamentos informados
+function peApply(recs,lrecs,log){
+  const R=JSON.parse(JSON.stringify(recs)),L=JSON.parse(JSON.stringify(lrecs));
+  const by=CU?SHORT(CU.name):'',at=Date.now();let i=0;
+  // lançamentos novos primeiro, depois os itens
+  const keys=Object.keys(PE.ch).sort((a,b)=>b.endsWith('|novo')-a.endsWith('|novo'));
+  for(const key of keys){
+    const p=key.split('|'),T=p[0]==='T',date=p[1],uid=T?+p[2]:null,f=T?p[3]:p[2],v=PE.ch[key];
+    const list=T?R:L;
+    let r=list.find(x=>x.date===date&&(!T||x.userId===uid));
+    if(!r){
+      r=T?{id:at+(++i),date,userId:uid,wsAvail:true,opErr:{hasErr:false,desc:''},sysUse:{used:true,desc:''},idx4:{ok:true,desc:''}}
+        :{id:at+(++i),date,doc:{ok:true,desc:''},time:{val:''},charge:{ok:true,desc:''},idx4:{ok:true,desc:''}};
+      list.push(r);
+      if(log&&f!=='novo')(r.log=r.log||[]).push({at,by,f:'novo'});
+    }
+    if(f==='novo'){if(log)(r.log=r.log||[]).push({at,by,f});continue}
+    const D=(T?PE_T:PE_L)[f],de=D.get(r);
+    if(de!==v){D.set(r,v);if(log)(r.log=r.log||[]).push({at,by,f,de,para:v})}
+    if(D.d&&PE.desc[key]!==undefined)r[D.d].desc=PE.desc[key];
+  }
+  return{R,L};
+}
+function peWith(fn){const a=peApply(gR(),gLR(),false);_ovR=a.R;_ovL=a.L;try{return fn(a)}finally{_ovR=_ovL=null}}
+
+function peSet(key,v,orig){
+  if(PE.saving||CU?.role!=='lider')return;
+  if(v===orig){delete PE.ch[key];delete PE.desc[key]}else PE.ch[key]=v;
+  PE.msg='';peRefresh();
+}
+function peTgl(key){
+  const p=key.split('|'),T=p[0]==='T',f=T?p[3]:p[2],D=(T?PE_T:PE_L)[f];
+  const r=T?gR().find(x=>x.date===p[1]&&x.userId===+p[2]):gLR().find(x=>x.date===p[1]);
+  const orig=r?D.get(r):true,cur=key in PE.ch?PE.ch[key]:orig;
+  peSet(key,!cur,orig);
+}
+function peTime(key,el){
+  let s=el.value.trim();const d=s.replace(/\D/g,'');
+  if(s){
+    const m=d.length===3?['0'+d[0],d.slice(1)]:d.length===4?[d.slice(0,2),d.slice(2)]:null;
+    if(!m||+m[0]>23||+m[1]>59){PE.msg='<span style="color:var(--danger)">Horário inválido: use o formato 20:30.</span>';peRefresh();return}
+    s=m.join(':');
+  }
+  const r=gLR().find(x=>x.date===key.split('|')[1]);
+  peSet(key,s,r?PE_L.time.get(r):'');
+}
+function peNew(key){peSet(key,true,false)}
+function peAddDay(){
+  const d=document.getElementById('pe-day')?.value,[a,b]=pePeriod();
+  if(!d)return;
+  if(d<a||d>b||d>TODAY()){PE.msg=`<span style="color:var(--danger)">Escolha uma data entre ${FD(a)} e ${FD(b<TODAY()?b:TODAY())}.</span>`}
+  else{PE.msg='';if(!PE.days.includes(d))PE.days.push(d)}
+  document.activeElement?.blur();peRefresh();
+}
+function peMove(n){PE.off+=n;PE.msg='';peRefresh()}
+function peUndo(key){
+  delete PE.ch[key];delete PE.desc[key];
+  if(key.endsWith('|novo')){const b=key.slice(0,-4);Object.keys(PE.ch).filter(k=>k.startsWith(b)).forEach(k=>{delete PE.ch[k];delete PE.desc[k]})}
+  peRefresh();
+}
+function peClear(){PE.ch={};PE.desc={};PE.days=[];PE.msg='';peRefresh()}
+function peRefresh(){
+  if(PAGE!=='period-grid')return;
+  const s=document.querySelector('.pe-wrap'),x=s?s.scrollLeft:0,y=window.scrollY;
+  renderPage();
+  const n=document.querySelector('.pe-wrap');if(n)n.scrollLeft=x;window.scrollTo(0,y);
+}
+// Busca a versão atual da nuvem, aplica só os itens alterados e confere se gravou
+async function peSave(){
+  if(PE.saving||!peN()||CU?.role!=='lider')return;
+  PE.saving=true;PE.msg='⏳ Salvando…';peRefresh();
+  const falha=m=>{PE.saving=false;PE.msg=`<span style="color:var(--danger)">⚠️ ${m} Suas alterações continuam aqui: tente salvar de novo.</span>`;peRefresh()};
+  if(!await cloudPull())return falha('Sem conexão com a nuvem.');
+  const n=peN(),a=peApply(gR(),gLR(),true);
+  const pares=[];
+  if(Object.keys(PE.ch).some(k=>k[0]==='T'))pares.push(['records',JSON.stringify(a.R)]);
+  if(Object.keys(PE.ch).some(k=>k[0]==='L'))pares.push(['lrecords',JSON.stringify(a.L)]);
+  for(const[k,s]of pares)await cloudPush(k,s);
+  if(!await cloudPull()||pares.some(([k,s])=>localStorage.getItem('inc2_'+k)!==s))return falha('Não foi possível confirmar a gravação.');
+  PE.ch={};PE.desc={};PE.days=[];PE.saving=false;
+  PE.msg=`<span style="color:var(--success)">✅ ${n} ${n===1?'alteração salva':'alterações salvas'}.</span>`;
+  peRefresh();
+}
+window.addEventListener('beforeunload',e=>{if(peN()){e.preventDefault();e.returnValue=''}});
+
+function pgPeriodGrid(){
+  const[a,b]=pePeriod(),ed=CU.role==='lider',cfg=gC(),TF=peTF(),LF=peLF();
+  const lbl=`${FD(a)} a ${FD(b)}`;
+  const R0=gR(),L0=gLR();
+  const antes=getTeamRankingsPeriod(a,b);
+  const{rk,lp,R,L}=peWith(x=>({rk:getTeamRankingsPeriod(a,b),lp:calcLeaderPeriod(a,b),R:x.R,L:x.L}));
+  const inP=r=>inPeriod(r.date,a,b);
+  const dates=[...new Set([...R.filter(inP),...L.filter(inP)].map(r=>r.date).concat(PE.days.filter(d=>d>=a&&d<=b)))].sort();
+  const tm={},lm={};R.forEach(r=>tm[r.date+'|'+r.userId]=r);L.forEach(r=>lm[r.date]=r);
+  const t0={},l0={};R0.forEach(r=>t0[r.date+'|'+r.userId]=1);L0.forEach(r=>l0[r.date]=1);
+  const WD=['dom','seg','ter','qua','qui','sex','sáb'];
+  const chip=(key,ok,txt,tip)=>`<button class="pe-c ${ok?'ok':'no'}${key in PE.ch?' mod':''}" ${ed?`onclick="peTgl('${key}')"`:'disabled'} title="${peEsc(tip)}">${ok?'✓':'✕'}${txt}</button>`;
+  const pct=s=>(s*100).toFixed(0)+'%';
+  const total=rk.reduce((s,r)=>s+r.payment,0);
+
+  // mantém a ordem do ranking salvo enquanto edita, para as linhas não pularem
+  const linhas=antes.map(o=>{
+    const r=rk.find(x=>x.user.id===o.user.id),u=o.user;
+    const mov=o.rank-r.rank;
+    return`<tr>
+      <td class="pe-n" title="${peEsc(u.name)}">${peEsc(SHORT(u.name))}<small>${peEsc(u.func)}</small></td>
+      ${[r.ws,r.err,r.sys,...(TF.length>3?[r.idx4]:[])].map(x=>`<td class="pe-s">${r.days?pct(x.score):'—'}</td>`).join('')}
+      <td class="pe-s"><b>${(r.compositeScore*100).toFixed(1)}%</b></td>
+      <td class="pe-s"><b>${r.rank}º</b>${mov?`<small style="color:${mov>0?'var(--success)':'var(--danger)'}">${mov>0?'▲':'▼'}${Math.abs(mov)}</small>`:''}</td>
+      <td class="pe-s" style="color:${r.qualified?'var(--success)':'var(--muted)'}"><b>${r.qualified?FM(r.payment):'—'}</b></td>
+      ${dates.map(d=>{
+        const x=tm[d+'|'+u.id],k=`T|${d}|${u.id}|`;
+        if(!x)return`<td class="pe-d">${ed&&absAtivoEm(u,d)?`<button class="pe-add" onclick="peNew('${k}novo')" title="Sem lançamento em ${FD(d)}. Clique para lançar.">+</button>`:'<span style="color:#cbd5e1">—</span>'}</td>`;
+        return`<td class="pe-d">${TF.map(f=>chip(k+f,PE_T[f].get(x),PE_T[f].k,`${peLbl('T',f)}: ${PE_T[f].get(x)?'OK':'Não OK'}${PE_T[f].d&&x[PE_T[f].d]?.desc?' · '+x[PE_T[f].d].desc:''}`)).join('')}</td>`;
+      }).join('')}</tr>`;
+  }).join('');
+  const nc=TF.length+4; // colunas de resumo + nome
+  const lScore={doc:lp.doc,time:lp.time,charge:lp.charge,i4:lp.idx4};
+  const linhasL=LF.map(f=>`<tr>
+    <td class="pe-n pe-l" title="${peEsc(peLbl('L',f))}"><div>${peEsc(peLbl('L',f))}</div></td>
+    <td class="pe-s" colspan="${nc-1}" style="text-align:right"><b>${lp.days?pct(lScore[f].score):'—'}</b> · <b style="color:var(--success)">${FM(lScore[f].val)}</b></td>
+    ${dates.map(d=>{
+      const x=lm[d],k=`L|${d}|`;
+      if(!x)return`<td class="pe-d">${ed&&f===LF[0]?`<button class="pe-add" onclick="peNew('${k}novo')" title="Índices do líder não lançados em ${FD(d)}. Clique para lançar.">+</button>`:'<span style="color:#cbd5e1">—</span>'}</td>`;
+      if(f==='time'){const v=PE_L.time.get(x);
+        return`<td class="pe-d"><input class="pe-t ${!v?'vz':ISOK_T(v)?'ok':'no'}${k+f in PE.ch?' mod':''}" value="${peEsc(v)}" maxlength="5" inputmode="numeric" placeholder="--:--" ${ed?`onchange="peTime('${k}time',this)"`:'disabled'} title="${v?(ISOK_T(v)?'Dentro do prazo':'Fora do prazo (limite 20:30)'):'Sem horário informado'}"/></td>`}
+      return`<td class="pe-d">${chip(k+f,PE_L[f].get(x),'',`${PE_L[f].get(x)?'OK':'Não OK'}${x[PE_L[f].d]?.desc?' · '+x[PE_L[f].d].desc:''}`)}</td>`;
+    }).join('')}</tr>`).join('');
+
+  const nome=id=>SHORT(gU().find(u=>u.id===+id)?.name||String(id));
+  const pend=Object.keys(PE.ch).sort((x,y)=>x.split('|')[1].localeCompare(y.split('|')[1])||x.localeCompare(y)).map(key=>{
+    const p=key.split('|'),T=p[0]==='T',f=T?p[3]:p[2],D=(T?PE_T:PE_L)[f],v=PE.ch[key];
+    const r=T?tm[p[1]+'|'+p[2]]:lm[p[1]];
+    return`<tr><td><b>${FD(p[1])}</b></td><td>${T?peEsc(nome(p[2])):'Líder'}</td><td style="max-width:320px">${peEsc(peLbl(p[0],f))}</td>
+      <td>${f==='novo'?'<span class="badge b-blue">Novo</span>':`<span class="badge ${f==='time'?(ISOK_T(v)?'b-green':'b-red'):v?'b-green':'b-red'}">${peEsc(peVal(v))}</span>`}</td>
+      <td>${D?.d&&v===false?`<input value="${peEsc(PE.desc[key]??r?.[D.d]?.desc??'')}" oninput="PE.desc['${key}']=this.value" placeholder="Descreva a ocorrência…" style="width:100%;min-width:180px;padding:6px 9px;border:1.5px solid var(--border);border-radius:6px;font-size:12px"/>`:''}</td>
+      <td><button class="btn btn-ghost btn-sm" onclick="peUndo('${key}')">Desfazer</button></td></tr>`;
+  }).join('');
+  const hist=[...R0.filter(inP).flatMap(r=>(r.log||[]).map(l=>({...l,d:r.date,t:'T',q:nome(r.userId)}))),
+    ...L0.filter(inP).flatMap(r=>(r.log||[]).map(l=>({...l,d:r.date,t:'L',q:'Líder'})))].sort((x,y)=>y.at-x.at);
+
+  return`<style>
+  .pe-wrap{overflow-x:auto}.pe-wrap table{width:max-content;min-width:100%}
+  .pe-wrap th,.pe-wrap td{padding:2px 3px;text-align:center}
+  .pe-wrap th{font-size:9px;letter-spacing:0;line-height:1.35}
+  .pe-wrap .pe-n{position:sticky;left:0;z-index:2;background:#fff;text-align:left;padding-left:12px;font-weight:700;font-size:11px;width:150px;min-width:150px;max-width:150px;line-height:1.25;border-right:1px solid var(--border)}
+  .pe-wrap th.pe-n{background:var(--bg)}
+  .pe-n small,.pe-s small{display:block;font-size:9px;font-weight:600;color:var(--muted)}
+  .pe-l div{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:9px}
+  .pe-s{font-size:11px;white-space:nowrap}.pe-wrap td.pe-d{border-left:1px solid var(--bg);min-width:40px}
+  .pe-c{display:block;width:34px;height:15px;line-height:15px;padding:0;margin:1px auto;border:0;border-radius:3px;font:700 9.5px/15px 'Segoe UI',system-ui,sans-serif;cursor:pointer}
+  .pe-c.ok{background:#dcfce7;color:#15803d}.pe-c.no{background:#dc2626;color:#fff}
+  .pe-c:disabled,.pe-t:disabled{cursor:default;opacity:1}
+  .pe-c.mod,.pe-t.mod{position:relative;z-index:1;outline:2px solid #2563eb;outline-offset:0}
+  .pe-add{width:34px;height:24px;border:1.5px dashed #94a3b8;border-radius:6px;background:#fff;color:#475569;font-weight:800;cursor:pointer}
+  .pe-t{width:40px;height:22px;border:1px solid var(--border);border-radius:4px;font:700 10px 'Segoe UI',system-ui,sans-serif;text-align:center;padding:0}
+  .pe-t.ok{background:#dcfce7;color:#15803d}.pe-t.no{background:#fee2e2;color:#dc2626}.pe-t.vz{background:#fef3c7}
+  .pe-sec td{background:var(--bg)!important;font-size:10px;font-weight:700;color:var(--muted);text-align:left!important;padding:6px 12px!important}
+  .pe-bar{position:sticky;bottom:0;z-index:40;background:#fff;border:1px solid var(--border);border-radius:12px;padding:10px 16px;margin-bottom:18px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;box-shadow:0 -4px 16px rgba(0,0,0,.08)}
+  </style>
+  <div class="card"><div class="cb" style="padding:12px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <button class="btn btn-ghost btn-sm" onclick="peMove(-1)">◀ Ciclo anterior</button>
+    <div style="text-align:center"><div style="font-size:16px;font-weight:800;color:var(--primary)">${lbl}</div>
+      <div style="font-size:11px;color:var(--muted)">${PE.off?'Outro ciclo':'Período definido pelo administrador'} · ${dates.length} dias</div></div>
+    <button class="btn btn-ghost btn-sm" onclick="peMove(1)">Próximo ciclo ▶</button>
+    ${PE.off?'<button class="btn btn-ghost btn-sm" onclick="PE.off=0;peRefresh()">↩ Período oficial</button>':''}
+    <span style="flex:1"></span>
+    <span class="badge b-green">Equipe: ${FM(total)}</span><span class="badge b-purple">Líder: ${FM(lp.total)}</span>
+    ${ed?`<span class="flex gap8"><input type="date" id="pe-day" min="${a}" max="${b<TODAY()?b:TODAY()}" style="padding:5px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12px"/>
+      <button class="btn btn-ghost btn-sm" onclick="peAddDay()">+ Incluir dia</button></span>`:''}
+  </div></div>
+  <div class="card">
+    <div class="ch"><h3>🗂️ Período completo — ${ed?'clique em um item para alterar':'somente consulta'}</h3>
+      <span style="font-size:11px;color:var(--muted)">${TF.map(f=>`<b>${PE_T[f].k}</b> ${peEsc(peLbl('T',f))}`).join(' · ')}</span></div>
+    <div class="pe-wrap"><table><thead><tr><th class="pe-n">Colaborador</th>
+      ${TF.map(f=>`<th title="${peEsc(peLbl('T',f))}">${PE_T[f].k}</th>`).join('')}<th>Score</th><th>Pos.</th><th>Valor</th>
+      ${dates.map(d=>`<th>${FD(d).slice(0,5)}<br>${WD[ABS_PD(d).getDay()]}</th>`).join('')}</tr></thead><tbody>
+      ${linhas}
+      <tr class="pe-sec"><td colspan="${nc+dates.length}">🎯 ÍNDICES DO LÍDER</td></tr>
+      ${linhasL}
+    </tbody></table></div>
+    ${dates.length?'':'<div class="cb" style="text-align:center;color:var(--muted)">Nenhum lançamento neste ciclo.</div>'}
+  </div>
+  ${ed&&(peN()||PE.msg)?`<div class="pe-bar">
+    ${peN()?`<b>${peN()} ${peN()===1?'alteração':'alterações'} para salvar</b><span style="font-size:12px;color:var(--muted)">Score, posição e valor já mostram a prévia.</span>`:''}
+    <span style="font-size:12px;font-weight:600">${PE.msg}</span><span style="flex:1"></span>
+    ${peN()?`<button class="btn btn-ghost btn-sm" onclick="peClear()" ${PE.saving?'disabled':''}>Descartar</button>
+    <button class="btn btn-success" onclick="peSave()" ${PE.saving?'disabled':''}>💾 Salvar alterações</button>`:''}</div>`:''}
+  ${ed&&peN()?`<div class="card"><div class="ch"><h3>✏️ Alterações para salvar</h3></div><div class="tw"><table><thead><tr><th>Data</th><th>Quem</th><th>Item</th><th>Novo valor</th><th>Ocorrência</th><th></th></tr></thead><tbody>${pend}</tbody></table></div></div>`:''}
+  <div class="card"><div class="ch"><h3>🕘 Histórico de alterações — ${lbl}</h3><span class="badge b-blue">${hist.length}</span></div>
+    ${hist.length?`<div class="tw" style="max-height:340px;overflow-y:auto"><table><thead><tr><th>Alterado em</th><th>Por</th><th>Dia lançado</th><th>Colaborador</th><th>Item</th><th>Mudança</th></tr></thead><tbody>
+    ${hist.map(h=>`<tr><td>${new Date(h.at).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</td><td>${peEsc(h.by)}</td><td>${FD(h.d)}</td><td><b>${peEsc(h.q)}</b></td><td style="max-width:320px">${peEsc(peLbl(h.t,h.f))}</td><td>${h.f==='novo'?'Lançamento incluído':`${peEsc(peVal(h.de))} → <b>${peEsc(peVal(h.para))}</b>`}</td></tr>`).join('')}
+    </tbody></table></div>`:'<div class="cb" style="font-size:12px;color:var(--muted)">Nenhuma alteração registrada neste ciclo.</div>'}</div>`;
+}
+// Mantém o histórico quando o dia é salvo de novo pelo Lançamento Diário
+function peKeepLog(T,old,novo){
+  if(!old)return novo;
+  const log=[...(old.log||[])],at=Date.now(),by=CU?SHORT(CU.name):'';
+  for(const[f,D]of Object.entries(T?PE_T:PE_L)){const de=D.get(old),para=D.get(novo);if(de!==para)log.push({at,by,f,de,para})}
+  if(log.length)novo.log=log;
+  return novo;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -2345,7 +2593,7 @@ function startAutoSync(){
     const after=snap();
     const a=document.activeElement;
     const typing=a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT');
-    if(before!==after&&!typing&&CU){render()}
+    if(before!==after&&!typing&&CU){if(PAGE==='period-grid')peRefresh();else render()}
   },20000);
 }
 (async function(){
