@@ -211,7 +211,7 @@ tr:hover td{background:#f8fafc}
 // ════════════════════════════════════════════════════════════
 // ---- SINCRONIZACAO NA NUVEM (Google Apps Script + Planilha) ----
 const API_URL='https://script.google.com/macros/s/AKfycbxl20bSR86VmX5uafypBa_uWy-ptosyC5pwSB4M9tGZUZahRpIElmYo2QlC6RZXE0Sncw/exec'; // link do Apps Script (deploy Web App)
-const SYNC_KEYS=['users','cfg','records','lrecords','wavail','wconf','concPeriod','init'];
+const SYNC_KEYS=['users','cfg','records','lrecords','wavail','wconf','concPeriod','lvalid','init'];
 let _cloudOK=false;
 
 const DB={
@@ -315,7 +315,7 @@ function login(usr,pwd){
 }
 function logout(){
   if(peN()&&!confirm('Há alterações do período ainda não salvas. Sair e descartar?'))return;
-  PE.ch={};PE.desc={};PE.days=[];PE.off=0;PE.msg='';CU=null;render();
+  PE.ch={};PE.desc={};PE.days=[];PE.off=0;PE.msg='';VL.in={};VL.obs={};VL.off=0;VL.msg='';CU=null;render();
 }
 
 // ════════════════════════════════════════════════════════════
@@ -774,7 +774,7 @@ function getTeamRankingsPeriod(start,end){
   calcs.forEach(c=>{if(!c.days){c.compositeScore=0;['ws','err','sys','idx4'].forEach(k=>c[k].score=0)}});
   calcs.sort((a,b)=>(b.days>0)-(a.days>0)||b.compositeScore-a.compositeScore);
   const slice=cfg.teamTotal/3;
-  return calcs.map((c,i)=>{const q=i<3&&c.days>0;return{...c,rank:i+1,payment:q?slice*c.compositeScore:0,qualified:q,slice}});
+  return calcs.map((c,i)=>{const q=i<3&&c.days>0;return{...c,rank:i+1,payment:q?slice:0,qualified:q,slice}}); // Top-3 recebe a fatia cheia; o score só define a posição
 }
 
 function calcLeaderPeriod(start,end){
@@ -785,18 +785,16 @@ function calcLeaderPeriod(start,end){
   const badTimeDays=recs.filter(r=>!ISOK_T(r.time?.val)).length;
   const noChargeDays=recs.filter(r=>r.charge?.ok===false).length;
   const noIdx4Days=recs.filter(r=>r.idx4?.ok===false).length;
-  const docScore=(n-noDocDays)/n;const timeScore=(n-badTimeDays)/n;
-  const chargeScore=(n-noChargeDays)/n;const idx4Score=(n-noIdx4Days)/n;
-  const t=cfg.leaderTotal;const li=cfg.li;
-  return{
-    total:t*(li.vehicleDoc/100)*docScore+t*(li.departureTime/100)*timeScore
-      +t*(li.systemCharge/100)*chargeScore+t*((li.extra||0)/100)*idx4Score,
-    doc:{score:docScore,val:t*(li.vehicleDoc/100)*docScore},
-    time:{score:timeScore,val:t*(li.departureTime/100)*timeScore},
-    charge:{score:chargeScore,val:t*(li.systemCharge/100)*chargeScore},
-    idx4:{score:idx4Score,val:t*((li.extra||0)/100)*idx4Score},
-    days:recs.length
-  };
+  const t=cfg.leaderTotal,li=cfg.li;
+  // Porcentagem validada pelo admin tem prioridade; sem validação, vale o calculado pelos lançamentos
+  const ok=(DB.get('lvalid',{})||{})[`${start}|${end}`]||{};
+  const it=(k,bad,peso)=>{const calc=recs.length?(n-bad)/n:0,valid=ok[k]||null,score=valid?valid.pct/100:calc;
+    return{score,val:t*((peso||0)/100)*score,calc,valCalc:t*((peso||0)/100)*calc,valid}};
+  const r={doc:it('doc',noDocDays,li.vehicleDoc),time:it('time',badTimeDays,li.departureTime),
+    charge:it('charge',noChargeDays,li.systemCharge),idx4:it('idx4',noIdx4Days,li.extra)};
+  const l=Object.values(r);
+  return{...r,total:l.reduce((s,x)=>s+x.val,0),totalCalc:l.reduce((s,x)=>s+x.valCalc,0),
+    validos:['doc','time','charge',...(li.extra>0?['idx4']:[])].filter(k=>r[k].valid).length,days:recs.length};
 }
 
 // ════════════════════════════════════════════════════════════
@@ -890,6 +888,7 @@ function navItems(){
       {id:'payconfig',ico:'⚙️',lbl:'Config. Incentivo'},
       {id:'weekend-admin',ico:'📅',lbl:'Escala Fim de Semana'},
       {id:'records-admin',ico:'📋',lbl:'Lançamentos'},
+      {id:'leader-valid',ico:'✅',lbl:'Validar Líder'},
       {id:'leader-calendar',ico:'🗓️',lbl:'Calendário Líder'},
       {id:'period-grid',ico:'🗂️',lbl:'Período Completo'},
       {id:'conc-dash',ico:'🏆',lbl:'Dashboard Concorrência'},
@@ -954,7 +953,7 @@ const TITLES={
   'daily-entry':'Lançamento Diário','weekend-leader':'Escala FS — Equipe',
   'my-tracking':'Meu Acompanhamento','weekend-avail':'Disponibilidade Fim de Semana',
   'leader-calendar':'Calendário de Finalizações — Líder',
-  'conc-dash':'Dashboard de Concorrência','period-grid':'Período Completo da Concorrência'
+  'conc-dash':'Dashboard de Concorrência','period-grid':'Período Completo da Concorrência','leader-valid':'Validar Índices do Líder'
 };
 
 function renderPage(){
@@ -982,7 +981,7 @@ function renderPage(){
     'daily-entry':pgDailyEntry,'weekend-leader':pgWeekendLeader,
     'my-tracking':pgMyTracking,'weekend-avail':pgWeekendAvail,
     'leader-calendar':pgLeaderCalendar,
-    'conc-dash':pgConcDash,'period-grid':pgPeriodGrid
+    'conc-dash':pgConcDash,'period-grid':pgPeriodGrid,'leader-valid':pgLeaderValid
   };
   const fn=pages[PAGE];
   c.innerHTML=fn?fn():'<p>Página não encontrada</p>';
@@ -1058,7 +1057,7 @@ function pgDash(){
       </tr>`).join('')}
       </tbody></table></div>
       <div style="padding:8px 14px;background:var(--bg);font-size:11px;color:var(--muted)">
-        🥇🥈🥉 Top-3 concorrem a uma fatia completa (${FM(slice)}) × score individual
+        🥇🥈🥉 Os 3 primeiros recebem a fatia completa (${FM(slice)}). O score define a posição.
       </div>
     </div>
 
@@ -1073,10 +1072,10 @@ function renderLeaderDetail(p,cfg){
   if(!p)return'<p style="color:var(--muted)">Sem dados.</p>';
   const li=cfg.li;
   const rows=[
-    {k:'doc',lbl:'📄 '+li.vehicleDocLabel,pct:li.vehicleDoc,score:p.doc?.score||0,val:p.doc?.val||0},
-    {k:'time',lbl:'🕗 '+li.departureTimeLabel,pct:li.departureTime,score:p.time?.score||0,val:p.time?.val||0},
-    {k:'charge',lbl:'💻 '+li.systemChargeLabel,pct:li.systemCharge,score:p.charge?.score||0,val:p.charge?.val||0},
-    ...(li.extra>0?[{k:'idx4',lbl:'➕ '+li.extraLabel,pct:li.extra,score:p.idx4?.score||0,val:p.idx4?.val||0}]:[]),
+    {k:'doc',lbl:'📄 '+li.vehicleDocLabel,pct:li.vehicleDoc,score:p.doc?.score||0,val:p.doc?.val||0,v:p.doc?.valid},
+    {k:'time',lbl:'🕗 '+li.departureTimeLabel,pct:li.departureTime,score:p.time?.score||0,val:p.time?.val||0,v:p.time?.valid},
+    {k:'charge',lbl:'💻 '+li.systemChargeLabel,pct:li.systemCharge,score:p.charge?.score||0,val:p.charge?.val||0,v:p.charge?.valid},
+    ...(li.extra>0?[{k:'idx4',lbl:'➕ '+li.extraLabel,pct:li.extra,score:p.idx4?.score||0,val:p.idx4?.val||0,v:p.idx4?.valid}]:[]),
   ];
   return rows.map(r=>{
     const s=(r.score*100).toFixed(1);
@@ -1087,9 +1086,10 @@ function renderLeaderDetail(p,cfg){
         <span style="font-weight:800;color:var(--success);font-size:12px">${FM(r.val)}</span>
       </div>
       <div class="pb"><div class="pf" style="width:${s}%;background:${color}"></div></div>
-      <div style="font-size:10px;color:var(--muted);margin-top:3px">${s}% de aproveitamento</div>
+      <div style="font-size:10px;color:var(--muted);margin-top:3px">${s}% de aproveitamento${r.v?` · ✅ validado${r.v.obs?': '+peEsc(r.v.obs):''}`:''}</div>
     </div>`;
   }).join('')+`<hr class="sep">
+  <div style="margin-bottom:8px">${vlBadge(p)}</div>
   <div class="fb"><strong>Total Apurado</strong>
     <strong style="color:var(--success);font-size:16px">${FM(p.total)}</strong></div>`;
 }
@@ -1214,7 +1214,7 @@ function pgPayConfig(){
   const c=gC();
   return`<div class="alert a-info mb">
     ℹ️ <strong>Modelo Top-3:</strong> o valor da Equipe é dividido em 3 fatias iguais.
-    Os 3 melhores colocados no ranking concorrem a uma fatia completa × seu score individual.
+    Os 3 melhores colocados no ranking recebem a fatia completa. O score define apenas a posição.
   </div>
   <div class="g2">
   <div class="card">
@@ -1810,12 +1810,13 @@ function saveLeaderRec(date){
 }
 
 // ════════════════════════════════════════════════════════════
-// PAGE: PERÍODO COMPLETO (líder edita · admin consulta)
+// PAGE: PERÍODO COMPLETO (líder e admin editam)
 // Todo o período da concorrência em uma tela. As alterações ficam em
 // rascunho (PE.ch) e só vão para os lançamentos ao clicar em Salvar.
 // ════════════════════════════════════════════════════════════
 const PE={ch:{},desc:{},off:0,days:[],msg:'',saving:false};
 let _ovR=null,_ovL=null; // lançamentos com o rascunho aplicado, só durante a prévia
+const peEd=()=>['lider','admin'].includes(CU?.role); // líder e admin editam
 const peN=()=>Object.keys(PE.ch).length;
 const peEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const PE_T={
@@ -1838,10 +1839,10 @@ const peLF=()=>gC().li.extra>0?['doc','time','charge','i4']:['doc','time','charg
 const peVal=v=>typeof v==='boolean'?(v?'OK':'Não OK'):(v||'sem horário');
 
 // Período oficial (definido pelo admin) deslocado em ciclos inteiros
-function pePeriod(){
+function pePeriod(off=PE.off){
   const base=_adminStart&&_adminEnd?[_adminStart,_adminEnd]:[CRM()+'-01',ABS_MLAST(CRM())];
-  if(!PE.off)return base;
-  const mv=d=>{const ym=addMonth(d.slice(0,7),PE.off);
+  if(!off)return base;
+  const mv=d=>{const ym=addMonth(d.slice(0,7),off);
     const fim=d===ABS_MLAST(d.slice(0,7));
     return`${ym}-${String(fim?MDAYS(ym):Math.min(+d.slice(8),MDAYS(ym))).padStart(2,'0')}`};
   return base.map(mv);
@@ -1872,7 +1873,7 @@ function peApply(recs,lrecs,log){
 function peWith(fn){const a=peApply(gR(),gLR(),false);_ovR=a.R;_ovL=a.L;try{return fn(a)}finally{_ovR=_ovL=null}}
 
 function peSet(key,v,orig){
-  if(PE.saving||CU?.role!=='lider')return;
+  if(PE.saving||!peEd())return;
   if(v===orig){delete PE.ch[key];delete PE.desc[key]}else PE.ch[key]=v;
   PE.msg='';peRefresh();
 }
@@ -1915,7 +1916,7 @@ function peRefresh(){
 }
 // Busca a versão atual da nuvem, aplica só os itens alterados e confere se gravou
 async function peSave(){
-  if(PE.saving||!peN()||CU?.role!=='lider')return;
+  if(PE.saving||!peN()||!peEd())return;
   PE.saving=true;PE.msg='⏳ Salvando…';peRefresh();
   const falha=m=>{PE.saving=false;PE.msg=`<span style="color:var(--danger)">⚠️ ${m} Suas alterações continuam aqui: tente salvar de novo.</span>`;peRefresh()};
   if(!await cloudPull())return falha('Sem conexão com a nuvem.');
@@ -1932,7 +1933,7 @@ async function peSave(){
 window.addEventListener('beforeunload',e=>{if(peN()){e.preventDefault();e.returnValue=''}});
 
 function pgPeriodGrid(){
-  const[a,b]=pePeriod(),ed=CU.role==='lider',cfg=gC(),TF=peTF(),LF=peLF();
+  const[a,b]=pePeriod(),ed=peEd(),cfg=gC(),TF=peTF(),LF=peLF();
   const lbl=`${FD(a)} a ${FD(b)}`;
   const R0=gR(),L0=gLR();
   const antes=getTeamRankingsPeriod(a,b);
@@ -1966,7 +1967,7 @@ function pgPeriodGrid(){
   const lScore={doc:lp.doc,time:lp.time,charge:lp.charge,i4:lp.idx4};
   const linhasL=LF.map(f=>`<tr>
     <td class="pe-n pe-l" title="${peEsc(peLbl('L',f))}"><div>${peEsc(peLbl('L',f))}</div></td>
-    <td class="pe-s" colspan="${nc-1}" style="text-align:right"><b>${lp.days?pct(lScore[f].score):'—'}</b> · <b style="color:var(--success)">${FM(lScore[f].val)}</b></td>
+    <td class="pe-s" colspan="${nc-1}" style="text-align:right">${lScore[f].valid?'<span title="Validado pelo administrador">✅</span> ':''}<b>${lp.days||lScore[f].valid?pct(lScore[f].score):'—'}</b> · <b style="color:var(--success)">${FM(lScore[f].val)}</b></td>
     ${dates.map(d=>{
       const x=lm[d],k=`L|${d}|`;
       if(!x)return`<td class="pe-d">${ed&&f===LF[0]?`<button class="pe-add" onclick="peNew('${k}novo')" title="Índices do líder não lançados em ${FD(d)}. Clique para lançar.">+</button>`:'<span style="color:#cbd5e1">—</span>'}</td>`;
@@ -2040,6 +2041,109 @@ function pgPeriodGrid(){
     ${hist.map(h=>`<tr><td>${new Date(h.at).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</td><td>${peEsc(h.by)}</td><td>${FD(h.d)}</td><td><b>${peEsc(h.q)}</b></td><td style="max-width:320px">${peEsc(peLbl(h.t,h.f))}</td><td>${h.f==='novo'?'Lançamento incluído':`${peEsc(peVal(h.de))} → <b>${peEsc(peVal(h.para))}</b>`}</td></tr>`).join('')}
     </tbody></table></div>`:'<div class="cb" style="font-size:12px;color:var(--muted)">Nenhuma alteração registrada neste ciclo.</div>'}</div>`;
 }
+// ════════════════════════════════════════════════════════════
+// PAGE: VALIDAR LÍDER (ADMIN)
+// O admin confirma a porcentagem de cada índice do líder no período.
+// Índice validado vale para o pagamento; sem validação, vale o calculado
+// pelos lançamentos (prévia).
+// ════════════════════════════════════════════════════════════
+const VL={in:{},obs:{},off:0,msg:'',saving:false};
+const vlKey=(k,a,b)=>`${a}|${b}|${k}`;
+function vlItens(){
+  const li=gC().li;
+  return[{k:'doc',lbl:li.vehicleDocLabel,pct:li.vehicleDoc,bad:r=>r.doc?.ok===false,tx:r=>r.doc?.desc},
+    {k:'time',lbl:li.departureTimeLabel,pct:li.departureTime,bad:r=>!ISOK_T(r.time?.val),tx:r=>r.time?.val},
+    {k:'charge',lbl:li.systemChargeLabel,pct:li.systemCharge,bad:r=>r.charge?.ok===false,tx:r=>r.charge?.desc},
+    ...(li.extra>0?[{k:'idx4',lbl:li.extraLabel,pct:li.extra,bad:r=>r.idx4?.ok===false,tx:r=>r.idx4?.desc}]:[])];
+}
+// Porcentagem digitada (aceita vírgula). null = vazia ou fora de 0 a 100
+function vlNum(s){const t=String(s??'').trim().replace('%','').replace(',','.');if(!t)return null;const n=Number(t);return n>=0&&n<=100?Math.round(n*100)/100:null}
+const vlFmt=n=>String(Math.round(n*10)/10).replace('.',',');
+const vlFmt2=n=>String(n).replace('.',',');
+function vlInput(k,el){
+  const[a,b]=pePeriod(VL.off);VL.in[vlKey(k,a,b)]=el.value;VL.msg='';
+  const n=vlNum(el.value),it=vlItens().find(x=>x.k===k),c=document.getElementById('vl-v-'+k);
+  if(c)c.textContent=n===null?'—':FM(gC().leaderTotal*it.pct/100*n/100);
+  el.style.borderColor=el.value.trim()&&n===null?'var(--danger)':'';
+}
+function vlUse(k,v){const[a,b]=pePeriod(VL.off);VL.in[vlKey(k,a,b)]=vlFmt(v);VL.msg='';renderPage()}
+function vlMove(n){VL.off+=n;VL.msg='';renderPage()}
+async function vlSave(keys,remover){
+  if(VL.saving||CU?.role!=='admin')return;
+  const[a,b]=pePeriod(VL.off),id=`${a}|${b}`,calc=calcLeaderPeriod(a,b),novo={};
+  const erro=m=>{VL.saving=false;VL.msg=`<span style="color:var(--danger)">⚠️ ${m}</span>`;if(PAGE==='leader-valid')renderPage()};
+  if(!remover)for(const k of keys){
+    const el=document.getElementById('vl-i-'+k),n=vlNum(el?el.value:'');
+    if(n===null)return erro('Informe uma porcentagem de 0 a 100 em cada índice que vai validar.');
+    novo[k]={pct:n,calc:calc.days?calc[k].calc:null,obs:(document.getElementById('vl-o-'+k)?.value||'').trim(),at:Date.now(),by:SHORT(CU.name)};
+  }
+  VL.saving=true;VL.msg='⏳ Salvando…';renderPage();
+  if(!await cloudPull())return erro('Sem conexão com a nuvem. Nada foi gravado: tente de novo.');
+  const todos=DB.get('lvalid',{})||{},at={...(todos[id]||{})};
+  keys.forEach(k=>{if(remover)delete at[k];else at[k]=novo[k]});
+  if(Object.keys(at).length)todos[id]=at;else delete todos[id];
+  const s=JSON.stringify(todos);
+  await cloudPush('lvalid',s);
+  if(!await cloudPull()||localStorage.getItem('inc2_lvalid')!==s)return erro('Não foi possível confirmar a gravação. Tente de novo.');
+  keys.forEach(k=>{delete VL.in[vlKey(k,a,b)];delete VL.obs[vlKey(k,a,b)]});
+  VL.saving=false;VL.msg=`<span style="color:var(--success)">✅ ${remover?'Validação removida':keys.length>1?'Todos os índices validados':'Índice validado'}.</span>`;
+  if(PAGE==='leader-valid')renderPage();
+}
+function vlBadge(p){
+  const t=vlItens().length,n=p.validos||0;
+  return n>=t?'<span class="badge b-green">✅ Validado pelo administrador</span>'
+    :`<span class="badge b-orange">${n?`${n} de ${t} índices validados`:'Prévia: aguardando validação'}</span>`;
+}
+
+function pgLeaderValid(){
+  const[a,b]=pePeriod(VL.off),cfg=gC(),p=calcLeaderPeriod(a,b),its=vlItens();
+  const recs=gLR().filter(r=>inPeriod(r.date,a,b)).sort((x,y)=>x.date.localeCompare(y.date));
+  const dis=VL.saving?'disabled':'';
+  return`
+  <div class="card"><div class="cb" style="padding:12px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <button class="btn btn-ghost btn-sm" onclick="vlMove(-1)">◀ Ciclo anterior</button>
+    <div style="text-align:center"><div style="font-size:16px;font-weight:800;color:var(--primary)">${FD(a)} a ${FD(b)}</div>
+      <div style="font-size:11px;color:var(--muted)">${VL.off?'Outro ciclo':'Período definido em Lançamentos'} · ${recs.length} dias lançados pelo líder</div></div>
+    <button class="btn btn-ghost btn-sm" onclick="vlMove(1)">Próximo ciclo ▶</button>
+    ${VL.off?'<button class="btn btn-ghost btn-sm" onclick="VL.off=0;renderPage()">↩ Período oficial</button>':''}
+    <span style="flex:1"></span>${vlBadge(p)}
+  </div></div>
+  <div class="g3 mb">
+    <div class="sc blue"><div class="sc-label">Meta do líder</div><div class="sc-val">${FM(cfg.leaderTotal)}</div><div class="sc-sub">${peEsc(SHORT(gU().find(u=>u.role==='lider')?.name||'Líder'))}</div></div>
+    <div class="sc orange"><div class="sc-label">Calculado pelos lançamentos</div><div class="sc-val">${recs.length?FM(p.totalCalc):'—'}</div><div class="sc-sub">Referência para a sua validação</div></div>
+    <div class="sc green"><div class="sc-label">Valor a pagar</div><div class="sc-val">${FM(p.total)}</div><div class="sc-sub">${p.validos>=its.length?'Todos os índices validados':'Índices sem validação usam o calculado'}</div></div>
+  </div>
+  ${its.map(it=>{
+    const v=p[it.k].valid,c=p[it.k].calc*100,key=vlKey(it.k,a,b);
+    const val=VL.in[key]??(v?vlFmt2(v.pct):recs.length?vlFmt(c):''),n=vlNum(val);
+    const bad=recs.filter(it.bad);
+    const mudou=v&&recs.length&&(v.calc===null||Math.abs(v.calc-p[it.k].calc)>1e-6);
+    return`<div class="card">
+      <div class="ch" style="gap:12px"><h3>${peEsc(it.lbl)} <span style="color:var(--muted);font-weight:400">(${it.pct}%)</span></h3>
+        ${v?'<span class="badge b-green">✅ Validado</span>':'<span class="badge b-orange">Aguardando</span>'}</div>
+      <div class="cb" style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-end">
+        <div style="flex:1 1 230px;font-size:12px;line-height:1.5">
+          <div class="idx-label">Lançamentos do líder</div>
+          ${recs.length?`<b style="font-size:15px">${vlFmt(c)}%</b> · ${recs.length-bad.length} de ${recs.length} dias OK
+          ${bad.length?`<div style="color:var(--danger);margin-top:2px">${bad.map(r=>`${FD(r.date).slice(0,5)}${it.tx(r)?' ('+peEsc(it.tx(r))+')':''}`).join(' · ')}</div>`:''}`:'<span style="color:var(--muted)">Nenhum dia lançado neste período.</span>'}
+        </div>
+        <div><div class="idx-label">% atingida</div>
+          <div class="flex gap8"><input id="vl-i-${it.k}" value="${peEsc(val)}" inputmode="decimal" ${dis} oninput="vlInput('${it.k}',this)" aria-label="Porcentagem atingida"
+            style="width:84px;padding:8px 10px;border:1.5px solid ${val&&n===null?'var(--danger)':'var(--border)'};border-radius:8px;font-size:16px;font-weight:800;text-align:right"/><b>%</b></div></div>
+        <div style="min-width:90px"><div class="idx-label">Valor</div><div id="vl-v-${it.k}" style="font-size:16px;font-weight:800;color:var(--success);padding:8px 0">${n===null?'—':FM(cfg.leaderTotal*it.pct/100*n/100)}</div></div>
+        <div style="flex:1 1 200px"><div class="idx-label">Observação (opcional)</div>
+          <input id="vl-o-${it.k}" value="${peEsc(VL.obs[key]??v?.obs??'')}" ${dis} oninput="VL.obs['${key}']=this.value" style="width:100%;padding:9px 11px;border:1.5px solid var(--border);border-radius:8px;font-size:12px"/></div>
+        <div class="flex gap8"><button class="btn btn-success" ${dis} onclick="vlSave(['${it.k}'])">${v?'Atualizar':'Validar'}</button>
+          ${v?`<button class="btn btn-ghost btn-sm" ${dis} onclick="vlSave(['${it.k}'],true)">Remover validação</button>`:''}</div>
+      </div>
+      ${v?`<div style="padding:8px 18px;background:var(--bg);font-size:11px;color:var(--muted)">Validado em ${new Date(v.at).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})} por ${peEsc(v.by)}: <b>${vlFmt2(v.pct)}%</b>
+        ${mudou?`<span style="color:var(--danger);font-weight:700"> · Os lançamentos mudaram depois da validação: agora dão ${vlFmt(c)}%. <a href="#" onclick="vlUse('${it.k}',${c});return false">Usar ${vlFmt(c)}%</a></span>`:''}</div>`:''}
+    </div>`}).join('')}
+  <div class="card"><div class="cb" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <span style="font-size:12px;font-weight:600">${VL.msg}</span><span style="flex:1"></span>
+    <button class="btn btn-success" ${dis} onclick="vlSave(${peEsc(JSON.stringify(its.map(i=>i.k)))})">✅ Validar todos os índices</button></div></div>`;
+}
+
 // Mantém o histórico quando o dia é salvo de novo pelo Lançamento Diário
 function peKeepLog(T,old,novo){
   if(!old)return novo;
@@ -2490,13 +2594,14 @@ function pgConcDash(){
           <div style="font-size:13px;font-weight:800">${SHORT(r.user.name)}</div>
           <div style="font-size:11px;color:#64748b;margin:2px 0">${r.user.func}</div>
           <div style="font-size:20px;font-weight:800;color:${['#15803d','#1d4ed8','#c2410c'][i]};margin-top:8px">${FM(r.payment)}</div>
-          <div style="font-size:10px;color:#64748b;margin-top:3px">Score ${(r.compositeScore*100).toFixed(1)}% × Fatia ${FM(slice)}</div>
+          <div style="font-size:10px;color:#64748b;margin-top:3px">Fatia completa · score ${(r.compositeScore*100).toFixed(1)}%</div>
         </div>`).join('')}
         <div style="border-radius:10px;padding:14px;background:#ede9fe;border:2px solid #7c3aed">
           <div style="font-size:10px;font-weight:700;color:#7c3aed;text-transform:uppercase;margin-bottom:4px">🎯 Líder</div>
           <div style="font-size:13px;font-weight:800">${SHORT(gU().find(u=>u.role==='lider')?.name||'Líder')}</div>
           <div style="font-size:20px;font-weight:800;color:#7c3aed;margin-top:8px">${FM(lPay.total)}</div>
           <div style="font-size:10px;color:#64748b;margin-top:3px">Aproveitamento: ${((lPay.total/(cfg.leaderTotal||1))*100).toFixed(1)}%</div>
+          <div style="margin-top:6px">${vlBadge(lPay)}</div>
         </div>
       </div>
       <div style="margin-top:16px;padding:14px;background:#f8fafc;border-radius:8px;border:1px solid var(--border)">
