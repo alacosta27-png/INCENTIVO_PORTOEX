@@ -318,7 +318,8 @@ function logout(){CU=null;render()}
 // ════════════════════════════════════════════════════════════
 // UTILS
 // ════════════════════════════════════════════════════════════
-const TODAY=()=>new Date().toISOString().split('T')[0];
+// Data local do aparelho (toISOString usa UTC e virava o dia às 21h no Brasil)
+const TODAY=()=>{const d=new Date();return`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};
 const FD=d=>{if(!d)return'—';const[y,m,dd]=d.split('-');return`${dd}/${m}/${y}`};
 const FM=v=>Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
 const MNAMES=['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
@@ -726,83 +727,12 @@ function absSyncUsers(){
 // ════════════════════════════════════════════════════════════
 // PAYMENT CALCULATIONS
 // ════════════════════════════════════════════════════════════
-function calcTeam(userId,month){
-  const cfg=gC();
-  const recs=gR().filter(r=>r.userId===userId&&r.date.startsWith(month));
-  const wconf=gWC().filter(c=>c.userId===userId&&c.date.startsWith(month));
-  const allWconf=gWC().filter(c=>c.date.startsWith(month));
-  const n=recs.length||1;
+// Mês e período usam o mesmo cálculo, para todas as telas mostrarem o mesmo resultado
+function calcTeam(userId,month){return calcTeamPeriod(userId,month+'-01',ABS_MLAST(month))}
 
-  const totalConfDates=[...new Set(allWconf.map(c=>c.date))].length;
-  const myConfDates=wconf.length;
-  const wsScore=totalConfDates>0?(myConfDates/totalConfDates):1;
+function getTeamRankings(month){return getTeamRankingsPeriod(month+'-01',ABS_MLAST(month))}
 
-  const errDays=recs.filter(r=>r.opErr?.hasErr).length;
-  const errScore=(n-errDays)/n;
-
-  const noSysDays=recs.filter(r=>r.sysUse?.used===false).length;
-  const sysScore=(n-noSysDays)/n;
-
-  const noIdx4Days=recs.filter(r=>r.idx4?.ok===false).length;
-  const idx4Score=(n-noIdx4Days)/n;
-
-  const ti=cfg.ti;
-  const compositeScore=(ti.weekendScale/100)*wsScore
-    +(ti.operationalErrors/100)*errScore
-    +(ti.systemUse/100)*sysScore
-    +((ti.extra||0)/100)*idx4Score;
-
-  return{
-    compositeScore,
-    ws:{score:wsScore,pct:ti.weekendScale},
-    err:{score:errScore,pct:ti.operationalErrors},
-    sys:{score:sysScore,pct:ti.systemUse},
-    idx4:{score:idx4Score,pct:ti.extra||0},
-    days:recs.length
-  };
-}
-
-function getTeamRankings(month){
-  const cfg=gC();
-  const equipe=gU().filter(u=>u.role==='equipe'&&absEligible(u,month+'-01',ABS_MLAST(month)));
-  const calcs=equipe.map(u=>({user:u,...calcTeam(u.id,month)}));
-  calcs.sort((a,b)=>b.compositeScore-a.compositeScore);
-  const slice=cfg.teamTotal/3;
-  return calcs.map((c,i)=>({
-    ...c,rank:i+1,
-    payment:i<3?slice*c.compositeScore:0,
-    qualified:i<3,
-    slice
-  }));
-}
-
-function calcLeader(month){
-  const cfg=gC();
-  const recs=gLR().filter(r=>r.date.startsWith(month));
-  const n=recs.length||1;
-
-  const noDocDays=recs.filter(r=>r.doc?.ok===false).length;
-  const badTimeDays=recs.filter(r=>!ISOK_T(r.time?.val)).length;
-  const noChargeDays=recs.filter(r=>r.charge?.ok===false).length;
-  const noIdx4Days=recs.filter(r=>r.idx4?.ok===false).length;
-
-  const docScore=(n-noDocDays)/n;
-  const timeScore=(n-badTimeDays)/n;
-  const chargeScore=(n-noChargeDays)/n;
-  const idx4Score=(n-noIdx4Days)/n;
-
-  const t=cfg.leaderTotal;
-  const li=cfg.li;
-  return{
-    total:t*(li.vehicleDoc/100)*docScore+t*(li.departureTime/100)*timeScore
-      +t*(li.systemCharge/100)*chargeScore+t*((li.extra||0)/100)*idx4Score,
-    doc:{score:docScore,val:t*(li.vehicleDoc/100)*docScore},
-    time:{score:timeScore,val:t*(li.departureTime/100)*timeScore},
-    charge:{score:chargeScore,val:t*(li.systemCharge/100)*chargeScore},
-    idx4:{score:idx4Score,val:t*((li.extra||0)/100)*idx4Score},
-    days:recs.length
-  };
-}
+function calcLeader(month){return calcLeaderPeriod(month+'-01',ABS_MLAST(month))}
 
 // ════════════════════════════════════════════════════════════
 // PERIOD-AWARE HELPERS
@@ -815,12 +745,9 @@ function inPeriod(date,start,end){
 function calcTeamPeriod(userId,start,end){
   const cfg=gC();
   const recs=gR().filter(r=>r.userId===userId&&inPeriod(r.date,start,end));
-  const wconf=gWC().filter(c=>c.userId===userId&&inPeriod(c.date,start,end));
-  const allWconf=gWC().filter(c=>inPeriod(c.date,start,end));
   const n=recs.length||1;
-  const totalConfDates=[...new Set(allWconf.map(c=>c.date))].length;
-  const myConfDates=wconf.length;
-  const wsScore=totalConfDates>0?(myConfDates/totalConfDates):1;
+  // Vale o que o líder lançou (Disp./Indisp.) em cada dia
+  const wsScore=(n-recs.filter(r=>r.wsAvail===false).length)/n;
   const errDays=recs.filter(r=>r.opErr?.hasErr).length;
   const errScore=(n-errDays)/n;
   const noSysDays=recs.filter(r=>r.sysUse?.used===false).length;
@@ -839,9 +766,11 @@ function getTeamRankingsPeriod(start,end){
   const cfg=gC();
   const equipe=gU().filter(u=>u.role==='equipe'&&(start&&end?absEligible(u,start,end):absEligible(u,CRM()+'-01',ABS_MLAST(CRM()))));
   const calcs=equipe.map(u=>({user:u,...calcTeamPeriod(u.id,start,end)}));
-  calcs.sort((a,b)=>b.compositeScore-a.compositeScore);
+  // Sem nenhum lançamento do líder no período não há o que apurar: não concorre e fica no fim da lista
+  calcs.forEach(c=>{if(!c.days){c.compositeScore=0;['ws','err','sys','idx4'].forEach(k=>c[k].score=0)}});
+  calcs.sort((a,b)=>(b.days>0)-(a.days>0)||b.compositeScore-a.compositeScore);
   const slice=cfg.teamTotal/3;
-  return calcs.map((c,i)=>({...c,rank:i+1,payment:i<3?slice*c.compositeScore:0,qualified:i<3,slice}));
+  return calcs.map((c,i)=>{const q=i<3&&c.days>0;return{...c,rank:i+1,payment:q?slice*c.compositeScore:0,qualified:q,slice}});
 }
 
 function calcLeaderPeriod(start,end){
@@ -877,6 +806,8 @@ let _adminEnd=_savedPeriod.end||'';
 let _availMonth=CRM();
 function addMonth(ym,delta){const[y,m]=ym.split('-').map(Number);const d=new Date(y,m-1+delta,1);return`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`}
 function nav(p){PAGE=p;renderPage()}
+// Período definido pelo admin em Lançamentos: é o mesmo para admin, líder e equipe
+function syncPeriod(){const p=DB.get('concPeriod',{start:'',end:''})||{};_adminStart=p.start||'';_adminEnd=p.end||''}
 
 // ════════════════════════════════════════════════════════════
 // RENDER ROOT
@@ -1021,7 +952,7 @@ const TITLES={
 };
 
 function renderPage(){
-  absAutoSync();
+  absAutoSync();syncPeriod();
   const t=document.getElementById('ptitle');
   const c=document.getElementById('pcontent');
   if(!t||!c)return;
@@ -1063,7 +994,7 @@ function rankIcon(r){
 
 function pgDash(){
   if(CU.role==='equipe')return pgMyTracking();
-  const hasPeriod=CU.role==='admin'&&_adminStart&&_adminEnd;
+  const hasPeriod=_adminStart&&_adminEnd;
   const month=CRM();
   const cfg=gC();
   const rankings=hasPeriod?getTeamRankingsPeriod(_adminStart,_adminEnd):getTeamRankings(month);
@@ -1076,7 +1007,7 @@ function pgDash(){
   const ti=cfg.ti;
   const periodLabel=hasPeriod?`${FD(_adminStart)} a ${FD(_adminEnd)}`:FMTH(month);
 
-  return`${hasPeriod?`<div class="alert a-info mb">📅 Dashboard filtrado: <strong>${periodLabel}</strong> — <a href="#" onclick="nav('records-admin')" style="color:var(--primary)">alterar período</a></div>`:''}
+  return`${hasPeriod?`<div class="alert a-info mb">📅 Dashboard filtrado: <strong>${periodLabel}</strong> — ${CU.role==='admin'?`<a href="#" onclick="nav('records-admin')" style="color:var(--primary)">alterar período</a>`:'período definido pelo administrador'}</div>`:''}
   <div class="g4 mb">
     <div class="sc blue"><div class="sc-label">Fatia (1/3)</div>
       <div class="sc-val">${FM(slice)}</div>
@@ -1110,7 +1041,7 @@ function pgDash(){
       </tr></thead><tbody>
       ${rankings.map(r=>`<tr ${r.qualified?'class="highlight"':''}>
         <td>${rankIcon(r.rank)}</td>
-        <td style="font-weight:700">${SHORT(r.user.name)}</td>
+        <td style="font-weight:700">${SHORT(r.user.name)}${r.days?'':' <span class="badge b-gray">sem lançamento</span>'}</td>
         <td><span class="badge ${r.user.func==='CONFERENTE'?'b-blue':'b-orange'}">${r.user.func}</span></td>
         <td>${(r.ws.score*100).toFixed(0)}%</td>
         <td>${(r.err.score*100).toFixed(0)}%</td>
@@ -1926,10 +1857,12 @@ function pgMyTracking(){
   const cfg=gC();
 
   if(CU.role==='lider'){
-    const p=calcLeader(month);
-    const lrecs=gLR().filter(r=>r.date.startsWith(month));
+    const hasP=_adminStart&&_adminEnd;
+    const pS=hasP?_adminStart:month+'-01',pE=hasP?_adminEnd:ABS_MLAST(month);
+    const p=calcLeaderPeriod(pS,pE);
+    const lrecs=gLR().filter(r=>inPeriod(r.date,pS,pE));
     return`<div class="track-head">
-      <h2>🎯 Meu Desempenho — ${FMTH(month)}</h2>
+      <h2>🎯 Meu Desempenho — ${hasP?`${FD(pS)} a ${FD(pE)}`:FMTH(month)}</h2>
       <p>${CU.name}</p>
     </div>
     <div class="g3 mb">
@@ -1947,7 +1880,7 @@ function pgMyTracking(){
     <div class="tw"><table><thead><tr>
       <th>Data</th><th>Doc Veículo</th><th>Horário Saída</th><th>Cobrança Sistema</th>
     </tr></thead><tbody>
-    ${lrecs.slice(0,10).sort((a,b)=>b.date.localeCompare(a.date)).map(r=>`<tr>
+    ${lrecs.sort((a,b)=>b.date.localeCompare(a.date)).slice(0,10).map(r=>`<tr>
       <td style="font-weight:700">${FD(r.date)}</td>
       <td>${r.doc?.ok===false?'<span class="badge b-red">❌ Não</span>':'<span class="badge b-green">✅ OK</span>'}</td>
       <td>${r.time?.val?`<span class="badge ${ISOK_T(r.time.val)?'b-green':'b-red'}">${r.time.val}</span>`:'—'}</td>
@@ -2284,7 +2217,7 @@ function pgConcDash(){
     </tr></thead><tbody>
     ${rankings.map(r=>`<tr ${r.qualified?'class="highlight"':''}>
       <td>${rankIcon(r.rank)}</td>
-      <td style="font-weight:700">${SHORT(r.user.name)}</td>
+      <td style="font-weight:700">${SHORT(r.user.name)}${r.days?'':' <span class="badge b-gray">sem lançamento</span>'}</td>
       <td><span class="badge ${r.user.func==='CONFERENTE'?'b-blue':'b-orange'}">${r.user.func}</span></td>
       <td>${(r.ws.score*100).toFixed(1)}%</td>
       <td>${(r.err.score*100).toFixed(1)}%</td>
